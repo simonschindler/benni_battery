@@ -6,9 +6,9 @@ import cycle_test as ct
 import cycle_web as cw
 
 
-def summary(capacity_mah):
+def summary(capacity_mah, cycle=1):
     return ct.CycleSummary(
-        cycle=1,
+        cycle=cycle,
         charge_duration_s=3600,
         charge_capacity_mah=capacity_mah + 20,
         charge_energy_wh=4.0,
@@ -53,6 +53,42 @@ class SnapshotTest(unittest.TestCase):
         self.assertEqual(snap["cells"][0]["status"], "done")
         self.assertAlmostEqual(snap["cells"][0]["pct_of_rated"], 83.33, places=2)
         self.assertEqual(snap["cells"][1]["status"], "pending")
+
+
+class ConditioningTest(unittest.TestCase):
+    def state_with(self, discharge_caps):
+        state = cw.LiveState()
+        state.start_batch(
+            ["cell1"], ct.CycleParams(cycles=5, conditioning_cycles=2), rated_mah=1200
+        )
+        state.start_cell(0, "cell1")
+        state.set_cycles(
+            [summary(cap, number) for number, cap in enumerate(discharge_caps, 1)]
+        )
+        return state.snapshot()
+
+    def test_cells_table_averages_only_post_conditioning_cycles(self):
+        snap = self.state_with([900, 950, 1080])
+
+        self.assertEqual(snap["reported_cycles"], "3-5")
+        self.assertAlmostEqual(snap["cells"][0]["mean_discharge_capacity_mah"], 1080.0)
+        self.assertAlmostEqual(snap["cells"][0]["pct_of_rated"], 90.0)
+
+    def test_cells_table_has_no_capacity_before_first_reported_cycle(self):
+        snap = self.state_with([900, 950])
+
+        self.assertNotIn("pct_of_rated", snap["cells"][0])
+        self.assertEqual(snap["cells"][0]["cycles_completed"], 2)
+
+    def test_cells_table_has_no_fade_from_a_single_reported_cycle(self):
+        snap = self.state_with([900, 950, 1080])
+
+        self.assertNotIn("capacity_fade_pct", snap["cells"][0])
+
+    def test_cells_table_reports_fade_across_reported_cycles(self):
+        snap = self.state_with([900, 950, 1000, 1020])
+
+        self.assertAlmostEqual(snap["cells"][0]["capacity_fade_pct"], 2.0)
 
 
 class HttpTest(unittest.TestCase):

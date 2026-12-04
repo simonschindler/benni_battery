@@ -82,6 +82,7 @@
   .status-done { color: var(--ok); }
   .status-running { color: var(--warn); }
   .status-error { color: var(--err); }
+  .status-failed, .status-aborted { color: var(--err); }
 </style>
 </head>
 <body>
@@ -296,7 +297,9 @@ async function poll() {
     if (!response.ok) { throw new Error("HTTP " + response.status); }
     const state = await response.json();
     setStatus(state.status, state.message);
-    $("rated").textContent = state.rated_mah ? "rated " + state.rated_mah + " mAh" : "";
+    const rated = state.rated_mah ? "rated " + state.rated_mah + " mAh" : "";
+    const reported = state.reported_cycles ? "mean of cycles " + state.reported_cycles : "";
+    $("rated").textContent = [rated, reported].filter(Boolean).join(" · ");
     const current = state.current;
     if (current) {
       $("cell").textContent = current.label;

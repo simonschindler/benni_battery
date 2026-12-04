@@ -9,7 +9,14 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from cycle_test import CycleParams, CycleSummary, Sample, compute_stats
+from cycle_test import (
+    CycleParams,
+    CycleSummary,
+    Sample,
+    compute_stats,
+    planned_cycle_range,
+    reported_cycles,
+)
 
 MAX_POINTS = 2000
 
@@ -51,15 +58,19 @@ def _cycle_dict(cycle: CycleSummary) -> dict[str, float]:
     }
 
 
-def _cell_summary(cell: CellRun, rated_mah: float | None) -> dict:
+def _cell_summary(
+    cell: CellRun, rated_mah: float | None, params: CycleParams | None
+) -> dict:
     data = {
         "label": cell.label,
         "status": cell.status,
         "cycles_completed": len(cell.cycles),
         "cycle_summaries": [_cycle_dict(cycle) for cycle in cell.cycles],
     }
-    if cell.cycles:
-        stats = compute_stats(cell.cycles)
+    # Statistics cover only the cycles after the conditioning ones.
+    reported = reported_cycles(cell.cycles, params) if params else cell.cycles
+    if reported:
+        stats = compute_stats(reported)
         for key in (
             "mean_charge_capacity_mah",
             "std_charge_capacity_mah",
@@ -69,9 +80,11 @@ def _cell_summary(cell: CellRun, rated_mah: float | None) -> dict:
             "mean_discharge_energy_wh",
             "mean_coulombic_efficiency_pct",
             "mean_energy_efficiency_pct",
-            "capacity_fade_pct",
         ):
             data[key] = round(stats[key], 3)
+        if len(reported) > 1:
+            # Fade needs at least two reported cycles.
+            data["capacity_fade_pct"] = round(stats["capacity_fade_pct"], 3)
         if rated_mah:
             data["pct_of_rated"] = round(
                 stats["mean_discharge_capacity_mah"] / rated_mah * 100.0, 2
@@ -130,12 +143,12 @@ class LiveState:
             if 0 <= self.current_index < len(self.cells):
                 self.cells[self.current_index].cycles = list(cycles)
 
-    def complete_cell(self, result=None) -> None:
+    def complete_cell(self, result=None, status: str = "done") -> None:
         with self._lock:
             if 0 <= self.current_index < len(self.cells):
                 if result is not None:
                     self.cells[self.current_index].cycles = list(result.cycles)
-                self.cells[self.current_index].status = "done"
+                self.cells[self.current_index].status = status
 
     def wait_for_swap(self, message: str) -> None:
         with self._lock:
@@ -156,6 +169,10 @@ class LiveState:
         with self._lock:
             self.status = "error"
             self.message = message
+            if 0 <= self.current_index < len(self.cells):
+                cell = self.cells[self.current_index]
+                if cell.status == "running":
+                    cell.status = "aborted"
 
     def snapshot(self) -> dict:
         with self._lock:
@@ -181,8 +198,11 @@ class LiveState:
                 "message": self.message,
                 "rated_mah": self.rated_mah,
                 "total_cycles": self.params.cycles if self.params else 0,
+                "reported_cycles": planned_cycle_range(self.params) if self.params else "",
                 "current": current,
-                "cells": [_cell_summary(cell, self.rated_mah) for cell in self.cells],
+                "cells": [
+                    _cell_summary(cell, self.rated_mah, self.params) for cell in self.cells
+                ],
             }
 
 

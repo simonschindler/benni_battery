@@ -6,9 +6,11 @@ the initial investigation was this blog post, though it is incomplete and contai
 some inaccuracies: <https://pop.fsck.pl/hardware/zketech-ebc-a20.html>
 
 The device communicates over a **CH340 USB-serial adapter** (VID `0x1A86`,
-PID `0x7523`) at **9600 baud, 8E1** (8 data bits, even parity, 1 stop bit).
+PID `0x7523`) at **9600 baud, 8O1** (8 data bits, odd parity, 1 stop bit).
 There is no USB HID or custom USB class involved. It is plain serial over USB.
-Note that the parity is **even (E)**, not the more common none (8N1). Using the wrong parity setting will result in garbled or no communication.
+Note that the parity is **odd (O)**, not the more common none (8N1). The native
+app (`serialport::Parity::Odd`) and the WebUSB CH340 setup (line control `0xCB`)
+both use odd parity. Using the wrong parity setting will result in garbled or no communication.
 
 Some fields remain unknown and are noted as such.
 
@@ -78,11 +80,11 @@ payload  = [0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
 checksum = 0x05 ^ 0x00 ^ 0x00 ^ 0x00 ^ 0x00 ^ 0x00 ^ 0x00 = 0x05  ✓
 ```
 
-**Example:** CC discharge 200 mA, 3.3 V cutoff `fa 01 00 14 01 5a 00 00 4b f8`:
+**Example:** CC discharge 200 mA, 3.3 V cutoff `fa 01 00 14 01 5a 00 00 4e f8`:
 
 ```text
 payload  = [0x01, 0x00, 0x14, 0x01, 0x5a, 0x00, 0x00]
-checksum = 0x01 ^ 0x00 ^ 0x14 ^ 0x01 ^ 0x5a ^ 0x00 ^ 0x00 = 0x4b  ✓
+checksum = 0x01 ^ 0x00 ^ 0x14 ^ 0x01 ^ 0x5a ^ 0x00 ^ 0x00 = 0x4e  ✓
 ```
 
 ## Base240 encoding
@@ -148,14 +150,15 @@ host → fa 05 00 00 00 00 00 00 05 f8    Connect (device LCD shows '-PC-')
 dev  → fa 64/65/66/6e/6f/70 ...         Firmware report  ┐ interleaved for ~15 s,
 dev  → fa 00/01/02 ...                  Idle report      ┘ then
 dev  → fa 00/01/02 ...                  Idle report only (firmware report stops)
-host → fa 01 00 14 01 5a 00 00 4b f8    Start CC discharge: 200 mA, 3.3 V cutoff
+host → fa 01 00 14 01 5a 00 00 4e f8    Start CC discharge: 200 mA, 3.3 V cutoff
 dev  → fa 0a ...                        CC active report (live current/voltage/mAh)
-dev  → fa 0a ...                        CC active report (repeats ~10×/sec)
+dev  → fa 0a ...                        CC active report (repeats about every 2 s)
 host → fa 0a 00 01 00 00 00 00 0b f8    Timer sync after 1 minute
 dev  → fa 0a ...                        CC active report continues
 ...
-dev  → fa 14 ...                        CC finished (cutoff voltage reached)
-dev  → fa 14 ...                        Finished report continues until stopped
+dev  → fa 14 ...                        CC finished (cutoff voltage reached), sent once
+dev  → fa 00 ...                        Idle report (capacity of the finished run kept)
+dev  → fa 00 ...                        Idle report continues
 host → fa 06 00 00 00 00 00 00 06 f8    Disconnect
 ```
 
@@ -164,8 +167,19 @@ Key points:
 - Reports never stop. The device always streams and the report type just changes
 - The host knows an operation finished when the cmd byte changes to the
   "finished" value (e.g. `0x14` for CC discharge)
+- The "finished" report is sent **once**. On the tested EBC-A20 (firmware 3.0.8)
+  it is followed at once by an idle report of the same mode, and idle reports
+  then continue about every 2 s, still carrying the run's capacity. Seen for CV
+  charge (`0x16`, cutoff current) and CC discharge (`0x14`, time limit). A host
+  that misses that single frame should treat idle reports after active ones as
+  the end of the run (`cycle_test.py` ends a phase after two consecutive idle
+  reports)
+- A charge started on a cell that is already full still reports active for a
+  few seconds before it finishes
 - If the user stops early, the host sends Stop (`0x02`), which switches the
   device back to sending idle reports
+- A new Start works directly after a run finished; no Stop is needed. The
+  capacity counter restarts at 0 with each Start
 
 ## Outbound frames (host → device)
 
@@ -239,7 +253,7 @@ it. Only the cutoff voltage then terminates the discharge.
 | `time` | minutes, base240 (0 = no limit) | 0–999 min |
 
 ```text
-200 mA, 3.3 V cutoff, no time limit → fa 01 00 14 01 5a 00 00 4b f8
+200 mA, 3.3 V cutoff, no time limit → fa 01 00 14 01 5a 00 00 4e f8
 ```
 
 ### `0x07` Adjust Constant Current Discharge
@@ -302,7 +316,11 @@ current falls below the cutoff threshold, which indicates the battery is full.
 | --- | --- | --- |
 | `current` | mA ÷ 10, base240 | 10–5000 mA |
 | `voltage` | mV ÷ 10, base240 | 10–30000 mV |
-| `cutoff_i` | mA ÷ 10, base240 | 10–9990 mA |
+| `cutoff_i` | mA ÷ 10, base240 | 10–9990 mA (see note) |
+
+An EBC-A20 with firmware 3.0.8 applies a cutoff current of at least 100 mA:
+a charge requested with a 60 mA cutoff was echoed in the charge report as
+100 mA and ended at 0.10 A.
 
 ### `0x28` Continue Constant Voltage Charge
 
@@ -435,8 +453,8 @@ Payload layout:
 | `[5–6]` | Capacity | base240 → mAh |
 | `[7–8]` | Unknown | base240, always 0 in observed frames |
 | `[9–10]` | Firmware version | base240 (e.g. 302 → "3.0.2") |
-| `[11–12]` | Unknown | base240, always 2988 in observed frames |
-| `[13–14]` | Unknown | base240, always 2087 in observed frames |
+| `[11–12]` | Unknown | base240, device-specific (2988 on one unit, 2981 on another) |
+| `[13–14]` | Unknown | base240, device-specific (2087 on one unit, 2094 on another) |
 | `[15]` | Device type code | raw byte (see table below) |
 
 ### Constant current discharge report
@@ -463,7 +481,7 @@ Payload layout:
 | `[5–6]` | Capacity | base240 → mAh |
 | `[7–8]` | Unknown | base240, always 0 in observed frames |
 | `[9–10]` | Set discharge current | base240 × 10 → mA |
-| `[11–12]` | Set cutoff voltage | base240 → mV |
+| `[11–12]` | Set cutoff voltage | base240 × 10 → mV |
 | `[13–14]` | Set cutoff time | base240 → minutes (0 = no limit) |
 | `[15]` | Device type code | raw byte |
 
@@ -488,7 +506,7 @@ Payload layout:
 | `[5–6]` | Capacity | base240 → mAh |
 | `[7–8]` | Unknown | base240, always 0 in observed frames |
 | `[9–10]` | Set discharge power | base240 → W |
-| `[11–12]` | Set cutoff voltage | base240 → mV |
+| `[11–12]` | Set cutoff voltage | base240 × 10 → mV |
 | `[13–14]` | Set cutoff time | base240 → minutes (0 = no limit) |
 | `[15]` | Device type code | raw byte |
 
@@ -512,8 +530,8 @@ Payload layout:
 | `[5–6]` | Capacity | base240 → mAh |
 | `[7–8]` | Unknown | base240, always 0 in observed frames |
 | `[9–10]` | Set charge current | base240 × 10 → mA |
-| `[11–12]` | Set charge voltage | base240 → mV |
-| `[13–14]` | Set cutoff current | base240 → mA |
+| `[11–12]` | Set charge voltage | base240 × 10 → mV |
+| `[13–14]` | Set cutoff current | base240 × 10 → mA |
 | `[15]` | Device type code | raw byte |
 
 ## Device type codes
@@ -575,10 +593,13 @@ All inbound frames are 19 bytes: `[fa] [payload × 16] [chk] [f8]`.
 - `volt`: voltage (base240 → mV)
 - `mAh`: capacity (base240 → mAh)
 - `fw ver`: firmware version (base240, e.g. 302 → "3.0.2")
+- `set cur`: set current (base240 × 10 → mA)
 - `set pw`: set discharge power (base240 → W)
+- `cutoff V`, `set V`: set voltage (base240 × 10 → mV, the same units as the outbound command)
+- `cutoff I`: set cutoff current (base240 × 10 → mA)
 - `cutoff t`: cutoff time (base240 → minutes)
 - `dev`: device type code (raw byte)
-- `?`: unknown, always 0 in observed frames except firmware report P11–P14 (constants 2988 and 2087, meaning unknown)
+- `?`: unknown, always 0 in observed frames except firmware report P11–P14 (device-specific values such as 2988 and 2087, meaning unknown)
 
 **Command bytes by mode:**
 
