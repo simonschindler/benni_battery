@@ -1,9 +1,16 @@
 import json
+import os
+import subprocess
+import sys
+import textwrap
 import unittest
 import urllib.request
+from pathlib import Path
 
 import cycle_test as ct
 import cycle_web as cw
+
+HERE = Path(__file__).resolve().parent
 
 
 def summary(capacity_mah, cycle=1):
@@ -128,6 +135,44 @@ class HttpTest(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)
+
+
+class EncodingTest(unittest.TestCase):
+    def test_page_reaches_the_browser_intact_under_a_non_utf8_locale(self):
+        # Windows reads text files with its ANSI code page (cp1252) unless
+        # told otherwise, so the page's "..." and middle dot arrived garbled.
+        # A Latin-1 locale without UTF-8 mode does the same on macOS/Linux.
+        script = textwrap.dedent(
+            """
+            import locale, sys, urllib.request
+            import cycle_web as cw
+            if locale.getencoding().lower().replace("-", "") == "utf8":
+                sys.stdout.write("utf-8 locale")
+                sys.exit()
+            server, thread = cw.start_server(cw.LiveState(), port=0)
+            try:
+                url = f"http://127.0.0.1:{server.server_address[1]}/"
+                with urllib.request.urlopen(url) as response:
+                    served = response.read()
+            finally:
+                server.shutdown()
+                server.server_close()
+            intact = served == cw.index_path().read_bytes()
+            sys.stdout.write("intact" if intact else "garbled")
+            """
+        )
+        env = dict(os.environ, LC_ALL="en_US.ISO8859-1", PYTHONUTF8="0")
+        result = subprocess.run(
+            [sys.executable, "-X", "utf8=0", "-c", script],
+            cwd=HERE,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if result.stdout == "utf-8 locale":
+            self.skipTest("no non-UTF-8 locale on this system")
+        self.assertEqual(result.stdout, "intact", result.stderr)
 
 
 if __name__ == "__main__":

@@ -40,7 +40,7 @@ The producer **soldered cables directly to the cell contacts instead of using a 
     --discharge-current 0.24 --discharge-cutoff-voltage 2.75 \
     --rest 3600 --rated-mah 1200 --out results --web
   ```
-  (On Linux use `systemd-inhibit --what=idle:sleep` instead of `caffeinate -dimsu`. The exact command line is recorded at the top of `results/run.log`.)
+  (On Linux use `systemd-inhibit --what=idle:sleep` instead of `caffeinate -dimsu`; on Windows drop `caffeinate -dimsu` and use `.venv\Scripts\python`, see `AGENTS.md`. The exact command line is recorded at the top of `results/run.log`.)
 
 ### Measurement caveats
 

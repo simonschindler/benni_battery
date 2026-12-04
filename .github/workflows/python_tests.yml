@@ -1,0 +1,50 @@
+name: Python tests
+
+# The cycle-test scripts (cycle_test.py, cycle_web.py) on every OS a batch
+# may run on. Covers the software only; the EBC-A20 itself is not attached.
+
+on:
+  push:
+    paths:
+      - "*.py"
+      - "web/**"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".python-version"
+      - ".github/workflows/python_tests.yml"
+  pull_request:
+    paths:
+      - "*.py"
+      - "web/**"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".python-version"
+      - ".github/workflows/python_tests.yml"
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: ${{ matrix.os }}, Python ${{ matrix.python }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ["3.14"]
+        include:
+          - os: ubuntu-latest
+            python: "3.11" # the minimum in pyproject.toml
+    runs-on: ${{ matrix.os }}
+    env:
+      UV_PYTHON: ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: Install the locked environment
+        run: uv sync --locked
+      - name: Unit and integration tests
+        run: uv run --locked python -m unittest -v
+      - name: Simulated 2-cell batch
+        run: >-
+          uv run --locked python cycle_test.py --simulate --cells 2 --cycles 2
+          --conditioning-cycles 1 --sim-phase-seconds 1 --rest 0
+          --out sim-results --yes

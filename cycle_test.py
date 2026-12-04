@@ -3,12 +3,14 @@
 
 from __future__ import annotations
 
+import _thread
 import argparse
 import csv
 import shlex
 import signal
 import statistics
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -91,22 +93,46 @@ class CellFailed(RuntimeError):
 
 
 class Terminated(BaseException):
-    """Raised by the SIGTERM/SIGHUP handler so the run stops the device first.
+    """Raised by the termination handler so the run stops the device first.
 
     A BaseException, like KeyboardInterrupt, so ``except Exception`` blocks
     cannot swallow it.
     """
 
-    def __init__(self, signum: int):
+    def __init__(self, signum: int, reason: str | None = None):
         self.signum = int(signum)
-        super().__init__(f"terminated by {signal.Signals(self.signum).name}")
+        super().__init__(reason or f"terminated by {signal.Signals(self.signum).name}")
 
 
-# Closing the terminal (SIGHUP), killing tmux or a shutdown (SIGTERM) would
-# otherwise end the process without stopping the tester.
+# Closing the terminal (SIGHUP), killing tmux or a shutdown (SIGTERM), and
+# Ctrl-Break on Windows (SIGBREAK) would otherwise end the process without
+# stopping the tester.
 TERMINATION_SIGNALS = tuple(
-    getattr(signal, name) for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name)
+    getattr(signal, name)
+    for name in ("SIGTERM", "SIGHUP", "SIGBREAK")
+    if hasattr(signal, name)
 )
+
+# Windows console control events.
+CTRL_C_EVENT = 0
+CTRL_BREAK_EVENT = 1
+CTRL_CLOSE_EVENT = 2
+CTRL_LOGOFF_EVENT = 5
+CTRL_SHUTDOWN_EVENT = 6
+# After these Windows ends the process as soon as the handler returns, and
+# at the latest 5 s after a console window was closed.
+CONSOLE_CLOSE_EVENTS = {
+    CTRL_CLOSE_EVENT: "console window closed",
+    CTRL_LOGOFF_EVENT: "user logged off",
+    CTRL_SHUTDOWN_EVENT: "system shutting down",
+}
+CONSOLE_CLOSE_WAIT_S = 4.5
+# The main thread learns of a console close through this signal.
+CONSOLE_CLOSE_SIGNAL = getattr(signal, "SIGBREAK", signal.SIGTERM)
+console_close: dict[str, str | None] = {"reason": None}
+# Set once the run has stopped the tester and written its results.
+cleanup_done = threading.Event()
+_console_handlers: list = []  # ctypes callbacks must stay referenced
 
 
 def _terminate(signum, _frame) -> None:
@@ -114,12 +140,56 @@ def _terminate(signum, _frame) -> None:
     # right after it. A second signal must not interrupt the cleanup.
     for other in TERMINATION_SIGNALS:
         signal.signal(other, signal.SIG_IGN)
-    raise Terminated(signum)
+    raise Terminated(signum, console_close["reason"])
+
+
+def on_console_event(event: int) -> bool:
+    """Windows console control handler; Windows calls it on its own thread."""
+    reason = CONSOLE_CLOSE_EVENTS.get(event)
+    if reason is None:
+        return False  # Ctrl-C, Ctrl-Break: the C runtime raises SIGINT, SIGBREAK
+    console_close["reason"] = reason
+    # The main thread stops the tester and writes the results (_terminate).
+    # The process ends as soon as this returns, so wait for that first.
+    _thread.interrupt_main(CONSOLE_CLOSE_SIGNAL)
+    cleanup_done.wait(CONSOLE_CLOSE_WAIT_S)
+    return True
 
 
 def install_termination_handlers() -> None:
     for signum in TERMINATION_SIGNALS:
         signal.signal(signum, _terminate)
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        handler = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)(on_console_event)
+        _console_handlers.append(handler)
+        ctypes.windll.kernel32.SetConsoleCtrlHandler(handler, True)
+
+
+# SetThreadExecutionState flags: no idle sleep while the calling thread runs.
+ES_CONTINUOUS = 0x80000000
+ES_SYSTEM_REQUIRED = 0x00000001
+
+
+def keep_awake(log, kernel32=None) -> None:
+    """Windows: block idle sleep for as long as the run lasts.
+
+    On macOS and Linux, wrap the command in caffeinate or systemd-inhibit.
+    This does not stop a sleep the user asks for, a closed laptop lid or a
+    Windows Update restart.
+    """
+    if kernel32 is None:
+        if sys.platform != "win32":
+            return
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+    if kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED):
+        log("Windows will not sleep while the test runs.")
+    else:
+        log("WARNING: could not keep Windows awake; set the power plan to never sleep.")
 
 
 def encode_base240(value: int) -> tuple[int, int]:
@@ -1908,9 +1978,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Invalid parameters: {error}", file=sys.stderr)
         return 2
     if len(labels) > 1 and not args.simulate and not sys.stdin.isatty():
+        where = (
+            "Run it in Windows Terminal, PowerShell or cmd; Python does not see "
+            "Git Bash's window as a terminal."
+            if sys.platform == "win32"
+            else "Run it in a terminal, preferably inside tmux."
+        )
         print(
             "A batch of more than one cell needs an interactive terminal for the "
-            "cell-swap prompts. Run it in a terminal, preferably inside tmux.",
+            f"cell-swap prompts. {where}",
             file=sys.stderr,
         )
         return 2
@@ -1982,7 +2058,7 @@ def main(argv: list[str] | None = None) -> int:
         state = LiveState()
         state.start_batch(labels, params, rated_mah=args.rated_mah)
         try:
-            server, _thread = start_server(state, port=args.web_port)
+            server, _server_thread = start_server(state, port=args.web_port)
         except OSError as error:
             device.close()
             print(
@@ -2001,18 +2077,22 @@ def main(argv: list[str] | None = None) -> int:
         if not args.simulate:
             wait_for_enter()
 
+    keep_awake(console.log)
     install_termination_handlers()
 
-    return run_session(
-        device,
-        params,
-        labels,
-        args.out,
-        rated_mah=args.rated_mah,
-        state=state,
-        console=console,
-        gate=swap_confirmed,
-    )
+    try:
+        return run_session(
+            device,
+            params,
+            labels,
+            args.out,
+            rated_mah=args.rated_mah,
+            state=state,
+            console=console,
+            gate=swap_confirmed,
+        )
+    finally:
+        cleanup_done.set()  # a closed console window may end the process now
 
 
 if __name__ == "__main__":

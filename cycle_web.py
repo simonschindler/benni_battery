@@ -217,7 +217,10 @@ def make_server(
     state: LiveState, host: str = "127.0.0.1", port: int = 8765
 ) -> ThreadingHTTPServer:
     path = index_path()
-    index_html = path.read_text() if path.exists() else "<h1>EBC-A20 live</h1>"
+    # Explicit UTF-8: Windows would otherwise decode the page as cp1252.
+    index_html = (
+        path.read_text(encoding="utf-8") if path.exists() else "<h1>EBC-A20 live</h1>"
+    )
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:

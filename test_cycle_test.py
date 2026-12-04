@@ -1131,36 +1131,42 @@ class SessionAbortTest(unittest.TestCase):
         self.assertEqual(device.sent[-2:], [ct.stop_frame(), ct.disconnect_frame()])
 
 
+def run_simulation_and_signal(signum, **popen_kwargs):
+    """Start a simulated run, send ``signum`` once samples flow; (code, stats)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "cycle_test.py",
+                "--simulate",
+                "--cycles", "1",
+                "--rest", "0",
+                "--sim-phase-seconds", "30",
+                "--out", tmp,
+                "--yes",
+            ],
+            cwd=Path(__file__).resolve().parent,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            **popen_kwargs,
+        )
+        samples = Path(tmp) / "samples.csv"
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if samples.exists() and len(samples.read_text().splitlines()) > 2:
+                break
+            time.sleep(0.05)
+        proc.send_signal(signum)
+        proc.wait(timeout=20)
+        stats_path = Path(tmp) / "stats.txt"
+        stats = stats_path.read_text() if stats_path.exists() else ""
+    return proc.returncode, stats
+
+
 @unittest.skipUnless(hasattr(signal, "SIGHUP"), "needs POSIX signals")
 class SignalTest(unittest.TestCase):
     def run_and_signal(self, signum):
-        with tempfile.TemporaryDirectory() as tmp:
-            proc = subprocess.Popen(
-                [
-                    sys.executable,
-                    "cycle_test.py",
-                    "--simulate",
-                    "--cycles", "1",
-                    "--rest", "0",
-                    "--sim-phase-seconds", "30",
-                    "--out", tmp,
-                    "--yes",
-                ],
-                cwd=Path(__file__).resolve().parent,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            samples = Path(tmp) / "samples.csv"
-            deadline = time.monotonic() + 20
-            while time.monotonic() < deadline:
-                if samples.exists() and len(samples.read_text().splitlines()) > 2:
-                    break
-                time.sleep(0.05)
-            proc.send_signal(signum)
-            proc.wait(timeout=20)
-            stats_path = Path(tmp) / "stats.txt"
-            stats = stats_path.read_text() if stats_path.exists() else ""
-        return proc.returncode, stats
+        return run_simulation_and_signal(signum)
 
     def test_sigterm_aborts_cleanly(self):
         code, stats = self.run_and_signal(signal.SIGTERM)
@@ -1188,6 +1194,127 @@ class SignalTest(unittest.TestCase):
 
         for signum in ct.TERMINATION_SIGNALS:
             self.assertIs(signal.getsignal(signum), signal.SIG_IGN, signal.Signals(signum).name)
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows console events")
+class CtrlBreakTest(unittest.TestCase):
+    def test_ctrl_break_aborts_cleanly(self):
+        code, stats = run_simulation_and_signal(
+            signal.CTRL_BREAK_EVENT,
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+        )
+
+        self.assertEqual(code, 128 + signal.SIGBREAK)
+        self.assertIn("Status: aborted: terminated by SIGBREAK", stats)
+
+
+class ConsoleCloseTest(unittest.TestCase):
+    """Windows calls the console handler on its own thread and ends the
+    process as soon as it returns: the main thread must stop the tester and
+    write the results first."""
+
+    def setUp(self):
+        saved = {signum: signal.getsignal(signum) for signum in ct.TERMINATION_SIGNALS}
+        for signum, handler in saved.items():
+            self.addCleanup(signal.signal, signum, handler)
+        patcher = mock.patch.object(ct, "cleanup_done", threading.Event())
+        self.cleanup_done = patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(ct.console_close.update, reason=None)
+
+    def test_closing_the_window_stops_the_run_before_the_handler_returns(self):
+        ct.install_termination_handlers()
+        returned = []
+        handler = threading.Thread(
+            target=lambda: returned.append(ct.on_console_event(ct.CTRL_CLOSE_EVENT))
+        )
+
+        with self.assertRaises(ct.Terminated) as caught:
+            handler.start()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:  # the main thread at work
+                time.sleep(0.01)
+
+        self.assertEqual(str(caught.exception), "console window closed")
+        handler.join(0.3)
+        self.assertEqual(returned, [], "the handler returned before the cleanup")
+        self.cleanup_done.set()
+        handler.join(5)
+        self.assertEqual(returned, [True])
+
+    def test_ctrl_c_and_ctrl_break_go_to_the_signal_handlers(self):
+        self.assertFalse(ct.on_console_event(ct.CTRL_C_EVENT))
+        self.assertFalse(ct.on_console_event(ct.CTRL_BREAK_EVENT))
+        self.assertIsNone(ct.console_close["reason"])
+
+    def test_main_reports_the_cleanup_done(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            argv = ["--simulate", "--cycles", "1", "--rest", "0",
+                    "--sim-phase-seconds", "0.2", "--out", tmp, "--yes"]
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = ct.main(argv)
+
+        self.assertEqual(code, 0)
+        self.assertTrue(self.cleanup_done.is_set())
+
+
+class KeepAwakeTest(unittest.TestCase):
+    def kernel32(self, result):
+        calls = []
+
+        class Kernel32:
+            def SetThreadExecutionState(self, flags):
+                calls.append(flags)
+                return result
+
+        return Kernel32(), calls
+
+    def test_blocks_idle_sleep_on_windows(self):
+        kernel32, calls = self.kernel32(result=ct.ES_CONTINUOUS)
+        logs = []
+
+        ct.keep_awake(logs.append, kernel32=kernel32)
+
+        self.assertEqual(calls, [ct.ES_CONTINUOUS | ct.ES_SYSTEM_REQUIRED])
+        self.assertEqual(logs, ["Windows will not sleep while the test runs."])
+
+    def test_warns_when_windows_refuses(self):
+        kernel32, _calls = self.kernel32(result=0)
+        logs = []
+
+        ct.keep_awake(logs.append, kernel32=kernel32)
+
+        self.assertEqual(len(logs), 1)
+        self.assertTrue(logs[0].startswith("WARNING:"), logs)
+
+    @unittest.skipIf(sys.platform == "win32", "on Windows it calls the real API")
+    def test_does_nothing_elsewhere(self):
+        logs = []
+
+        ct.keep_awake(logs.append)
+
+        self.assertEqual(logs, [])
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows API")
+    def test_real_windows_api_accepts_the_request(self):
+        import ctypes
+
+        self.addCleanup(ctypes.windll.kernel32.SetThreadExecutionState, ct.ES_CONTINUOUS)
+        logs = []
+
+        ct.keep_awake(logs.append)
+
+        self.assertEqual(logs, ["Windows will not sleep while the test runs."])
+
+    def test_main_keeps_the_computer_awake(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            argv = ["--simulate", "--cycles", "1", "--rest", "0",
+                    "--sim-phase-seconds", "0.2", "--out", tmp, "--yes"]
+            with mock.patch.object(ct, "keep_awake") as keep_awake:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    ct.main(argv)
+
+        keep_awake.assert_called_once()
 
 
 class ConsoleTest(unittest.TestCase):
@@ -1287,6 +1414,20 @@ class StartupChecksTest(unittest.TestCase):
 
         self.assertEqual(code, 2)
         self.assertIn("interactive terminal", stderr.getvalue())
+
+    def test_windows_refusal_names_terminals_that_work(self):
+        # Python under Git Bash's terminal (mintty) sees no console.
+        stderr = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            ct.sys, "stdin", io.StringIO("")
+        ), mock.patch.object(ct.sys, "platform", "win32"), mock.patch.object(
+            ct, "SerialDevice", side_effect=AssertionError("port opened")
+        ), contextlib.redirect_stderr(stderr):
+            code = ct.main(["--cells", "2", "--port", "COM9", "--yes", "--out", tmp])
+
+        self.assertEqual(code, 2)
+        self.assertIn("PowerShell", stderr.getvalue())
+        self.assertIn("Git Bash", stderr.getvalue())
 
 
 class SimulatedRunTest(unittest.TestCase):

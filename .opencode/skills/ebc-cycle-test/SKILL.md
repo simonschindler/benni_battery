@@ -10,7 +10,7 @@ description: Use when running repeated charge/discharge cycle tests on a ZKETECH
 ## Before running
 
 - Quit the GUI app (`ebc_battery_tester`) and anything else using the port. Only one process can own it.
-- Install dependencies: `python3 -m venv .venv && .venv/bin/pip install -r requirements.txt`
+- Install dependencies: `uv sync` (builds `.venv` from `uv.lock`). Without uv: `python3 -m venv .venv && .venv/bin/pip install -r requirements.txt`.
 - Connect a battery to the tester.
 
 ## Workflow
@@ -62,9 +62,9 @@ Match the advertised test conditions; a typical 18650 rating is a 0.2C discharge
 
 - `--charge-timeout` (default 6 h) and `--discharge-timeout` (default twice the time a cell at `--rated-mah` needs, else 12 h) end a phase that never finishes. `--phase-timeout` sets both.
 - A cell that times out, gets no report from the tester for 120 s, shows no battery (single-cell run), or whose phase the device does not start (Stop and Connect, then Start again; 3 attempts) is stopped and marked `failed: <reason>`; the batch continues at the next swap prompt.
-- Ctrl-C, SIGTERM, SIGHUP (terminal closed, tmux killed) or a serial error (USB unplugged) stops the device, marks the current cell `aborted: <reason>` and writes partial results and `cells.csv`. Re-run the remaining cells with `--labels` into a new `--out` directory.
+- Ctrl-C, SIGTERM, SIGHUP (terminal closed, tmux killed), on Windows Ctrl-Break or closing the console window, or a serial error (USB unplugged) stops the device, marks the current cell `aborted: <reason>` and writes partial results and `cells.csv`. Re-run the remaining cells with `--labels` into a new `--out` directory.
 - A run refuses an `--out` directory that already holds `samples.csv` for one of its cells; `--overwrite` replaces them.
-- Exit code 0 only if every cell completed; 130 Ctrl-C, 143 SIGTERM, 129 SIGHUP.
+- Exit code 0 only if every cell completed; 130 Ctrl-C, 143 SIGTERM, 129 SIGHUP, 149 Ctrl-Break or closed console window (Windows).
 
 ## Live web UI and status
 
@@ -96,6 +96,7 @@ Run `cycle_test.py --help` for every flag. `--simulate` never touches hardware.
 - `No EBC-A20 serial port found` → run `--list-ports`, then pass `--port`.
 - `No battery detected` → verify the battery/cable is connected and the cell is above the start-voltage threshold.
 - `No reports from the tester` → the tester sends nothing: check its power supply and the USB cable. The battery wait resends Connect every 5 s, so a tester that comes back is picked up without a restart.
-- `Cell swap requires an interactive terminal` → run the batch from a real terminal (or tmux), not a pipe.
+- `Cell swap requires an interactive terminal` or `needs an interactive terminal` → run the batch from a real terminal (or tmux), not a pipe. On Windows use Windows Terminal, PowerShell or cmd; Python does not see Git Bash's window as a terminal.
+- Windows: the script blocks idle sleep itself while it runs; pause Windows Update for a multi-day batch, because an update restart ends the run without a clean stop.
 - `No charge reports 30 s after Start` → the device ignored a Start; the script retries. Repeated failures: check the cable and that no other program uses the port.
 - Tests: `.venv/bin/python -m unittest -v`

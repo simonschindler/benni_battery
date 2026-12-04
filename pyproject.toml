@@ -1,0 +1,13 @@
+[project]
+name = "ebc-cycle-test"
+version = "0.1.0"
+description = "Charge/discharge cycle tests with a ZKETECH EBC-A20 battery tester"
+requires-python = ">=3.11"
+dependencies = [
+    "matplotlib>=3.8",
+    "pyserial>=3.5",
+]
+
+[tool.uv]
+# Scripts only (cycle_test.py, cycle_web.py): nothing to build or install.
+package = false

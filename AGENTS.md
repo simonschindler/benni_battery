@@ -15,6 +15,7 @@ Git repo. History: upstream import of ebc-battery-tester (`7b65bf4`), cycle test
 - Tooling is ready and tested: unit/integration tests, `--simulate`, and short hardware runs on cell1 with the EBC-A20: 2 cycles with 2-min discharges, an interrupted run, Connect/Start timing experiments, a 2-cell batch driven through a terminal (swap prompt, stray Enter, same cell as "cell2"), a run stopped by SIGTERM + SIGHUP (tester left idle), and the battery wait's Connect retry against a silent tester.
 - **The real 4-cell batch has not run yet.** A first attempt started 2026-12-04 10:48 on the Mac and was stopped at 11:25, during cell1's first charge, to fix the tooling and move the test to another computer. Its data was discarded; observations are in `REPORT_NOTES.md`.
 - cell1 has been partly charged and discharged by the hardware checks (a few tens of mAh). That does not matter: cycles 1–2 are conditioning and are left out of the statistics.
+- Windows is supported in the code but has not been run on a Windows computer, with or without the tester. `.github/workflows/python_tests.yml` runs the tests and a simulated batch on Windows, Linux and macOS on every push that touches the Python files.
 - Next step: run the batch on the other computer (see "Next steps").
 
 ### Fixes made after the first hardware run (all covered by tests)
@@ -22,11 +23,12 @@ Git repo. History: upstream import of ebc-battery-tester (`7b65bf4`), cycle test
 - **Charge cutoff:** the EBC-A20 cannot end a charge below 0.10 A. A 60 mA request was echoed and applied as 100 mA. The default is now 0.1 A. The script reads the setpoints the device echoes and logs `Device setpoints: …` once per phase, plus `WARNING: device applied … (requested …)` on any mismatch.
 - **Conditioning:** `--conditioning-cycles N` leaves cycles 1..N out of `stats.txt`, `cells.csv` and the web UI.
 - **No data loss:** every report is streamed to `samples.csv` and flushed. `cycles.csv`, `stats.txt` and the plots are rewritten after every cycle. `run.log` records the command line, settings, device setpoints, warnings, phase results and errors.
-- **Clean abort:** on Ctrl-C, SIGTERM (shutdown, `kill`), SIGHUP (terminal closed, tmux killed), a serial error or a USB unplug the script sends Stop + Disconnect, writes partial results, marks the cell `aborted: <reason>` and writes `cells.csv`. Exit code 130 (Ctrl-C), 143 (SIGTERM), 129 (SIGHUP) or 1. After the first SIGTERM or SIGHUP both are ignored: a shutdown sends SIGTERM and, as tmux exits, SIGHUP right after, and the second must not cut the cleanup short. When both arrive at once, SIGHUP is handled first (exit 129) and Python prints a harmless `Signal 15 ignored due to race condition` on stderr. Checked on the tester.
+- **Clean abort:** on Ctrl-C, SIGTERM (shutdown, `kill`), SIGHUP (terminal closed, tmux killed), on Windows Ctrl-Break or a closed console window, a serial error or a USB unplug the script sends Stop + Disconnect, writes partial results, marks the cell `aborted: <reason>` and writes `cells.csv`. Exit code 130 (Ctrl-C), 143 (SIGTERM), 129 (SIGHUP), 149 (Windows: Ctrl-Break or closed window) or 1. After the first SIGTERM or SIGHUP both are ignored: a shutdown sends SIGTERM and, as tmux exits, SIGHUP right after, and the second must not cut the cleanup short. When both arrive at once, SIGHUP is handled first (exit 129) and Python prints a harmless `Signal 15 ignored due to race condition` on stderr. Checked on the tester.
 - **Timeouts and failed cells:** `--charge-timeout` (default 6 h) and `--discharge-timeout` (default twice the time the rated capacity needs, else 12 h); `--phase-timeout` sets both. A cell is marked `failed: <reason>` when a phase times out, the tester sends no report for 120 s, no battery is detected (single-cell runs only), or the device ignores Start three times (Stop and Connect are sent between attempts). The batch then continues at the next swap prompt.
 - **Swap safety:** the swap prompt ignores anything typed before it. An Enter pressed during a run (for example to check the tmux pane) used to answer the next prompt at once, so the next label was tested on the same cell. After a swap the batch waits for the new cell, with a reminder every minute, instead of failing it after 15 s. A batch refuses to start without an interactive terminal.
 - **Reconnect:** Connect is sent before every battery wait and Start retry, and a battery wait resends it every 5 s while the tester sends nothing. Connect is harmless when connected and brings back a tester that was reset (power blip) or lost the link, which streams nothing until Connect. A wait that hears nothing says `No reports from the tester` (check its power supply and USB cable) instead of `No battery detected`.
 - **Early-end check:** the tester also ends a phase when a contact opens (current below the charge cutoff, or voltage below the discharge cutoff). A phase whose last active reports were far from its cutoff (charge current above 1.5× the applied cutoff, discharge voltage more than 0.15 V above the cutoff, unless a discharge time limit ended it) is logged as `WARNING: cycle N <phase> may have ended early …` and flagged in `cycles.csv` (`flags`), `stats.txt` (a `WARNING:` line) and `cells.csv` (`flagged_cycles`), and marked ⚠ in the web UI. Flagged cycles still count in the mean; decide per case and say so in the report.
+- **Windows:** Ctrl-Break arrives as SIGBREAK and stops the run like SIGTERM (`terminated by SIGBREAK`). Closing the console window (or a logoff) calls a console handler on another thread. It hands the stop to the main thread and waits up to 4.5 s while the script sends Stop + Disconnect and writes the results (`console window closed`); Windows ends the process 5 s after the window closes. The script blocks idle sleep itself (`Windows will not sleep while the test runs.` in `run.log`). The web page is read as UTF-8; Windows' default cp1252 garbled two characters. On Windows the batch's no-terminal refusal names Windows Terminal, PowerShell or cmd, because Python does not see Git Bash's window as a terminal.
 - **Results are never overwritten by accident:** a run refuses an `--out` directory that already holds `samples.csv` for one of its cells unless `--overwrite` is given.
 - **Statistics wording:** "capacity change" (first to last reported cycle, negative = loss) replaces "fade". Std and change are left blank when only one cycle is reported. `cells.csv` is rewritten after each cell, not only at the end.
 - **Stale reports:** input buffered during a cell swap is dropped before battery detection. A "finished" report left over from the previous run no longer ends a new phase. Capacity is counted from the phase's lowest reading, because the counter resets at Start.
@@ -96,11 +98,22 @@ caffeinate -dimsu .venv/bin/python cycle_test.py --cells 4 --cycles 5 \
   --rest 3600 --rated-mah 1200 --out results --web
 ```
 
+Command (Windows PowerShell; in cmd end the lines with `^` instead of a backtick):
+
+```powershell
+.venv\Scripts\python cycle_test.py --cells 4 --cycles 5 `
+  --conditioning-cycles 2 `
+  --charge-current 0.6 --charge-voltage 4.2 --charge-cutoff-current 0.1 `
+  --discharge-current 0.24 --discharge-cutoff-voltage 2.75 `
+  --rest 3600 --rated-mah 1200 --out results --web
+```
+
 - Keep the computer awake for the whole batch:
   - macOS: `caffeinate -dimsu`.
   - Linux: replace it with `systemd-inhibit --what=idle:sleep`, or disable suspend.
-  - Windows: set the power plan to never sleep.
+  - Windows: the script blocks idle sleep itself. Keep a laptop on mains power with the lid open (or set the lid action to "Do nothing"), and pause Windows Update for the length of the batch (Settings → Windows Update → Pause updates): an update restart ends the run without a clean stop.
 - Run the batch inside `tmux` (`tmux new -s ebc`; detach with Ctrl-b d; reattach with `tmux attach -t ebc`). The batch then survives a closed terminal or SSH session. The swap prompt needs an interactive terminal.
+  - Windows has no tmux. Run the batch in Windows Terminal, PowerShell or cmd (not Git Bash) and leave the window open: closing it stops the tester cleanly but ends the batch.
 - `--web` serves `http://127.0.0.1:8765/` on localhost only. It shows a live V/I chart, the current cell's cycles and a completed-cells table.
   - Add `--no-open` on a headless machine.
   - From another machine: `ssh -L 8765:127.0.0.1:8765 <host>`, then open the same URL.
@@ -113,20 +126,24 @@ caffeinate -dimsu .venv/bin/python cycle_test.py --cells 4 --cycles 5 \
 - `cycle_test.py`: the CLI. Contains the protocol codec, cycle runner, batch mode, live status line, and CSV/stats/plot output.
 - `cycle_web.py` + `web/index.html`: stdlib live web UI (`/api/state` JSON, no external deps).
 - `test_cycle_test.py`, `test_cycle_web.py`: unit and integration tests (`.venv/bin/python -m unittest`).
-- `requirements.txt`: pyserial, matplotlib. The venv is `.venv/` (gitignored). Developed on Python 3.14.
+- `pyproject.toml` + `uv.lock`: the dependencies (pyserial, matplotlib) for uv, locked for macOS, Linux and Windows. `.python-version` pins Python 3.14, which every hardware run used; the tests also pass on 3.11, the minimum. `requirements.txt` lists the same packages, unpinned, for pip. The venv is `.venv/` (gitignored).
 - `.opencode/skills/ebc-cycle-test/SKILL.md`: agent usage skill (flags, outputs, failure handling, troubleshooting).
+- `.github/workflows/python_tests.yml`: GitHub Actions. On pushes that touch the Python files it runs the tests and a simulated 2-cell batch on Windows, Linux and macOS with Python 3.14, and on Linux with 3.11.
 - Upstream Rust app: build with `cargo build --release`; the binary is `target/release/ebc_battery_tester`. It is not needed for the test. Quit it if it is running, because it holds the port.
 
 Set up on a new computer:
 
 ```bash
 git clone <remote> benni && cd benni
-python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+uv sync
 .venv/bin/python -m unittest
 .venv/bin/python cycle_test.py --list-ports
 ```
 
-On Windows use `.venv\Scripts\python` in place of `.venv/bin/python`.
+- `uv sync` builds `.venv` from `uv.lock` with Python 3.14, downloading Python if the computer lacks it. Install uv first: https://docs.astral.sh/uv/getting-started/installation/.
+- `uv run cycle_test.py …` also works; it checks the environment first. The commands here call `.venv/bin/python` directly, as in every tested run.
+- Without uv: `python3 -m venv .venv && .venv/bin/pip install -r requirements.txt` (newest package versions, not the locked ones).
+- On Windows use `.venv\Scripts\python` in place of `.venv/bin/python`.
 
 Simulate without hardware:
 
@@ -159,14 +176,15 @@ Simulate without hardware:
 
 ## Next steps (on the new computer)
 
-1. Clone, create the venv, run the tests (all must pass) and `--list-ports`.
+1. Clone, run `uv sync`, run the tests (all must pass; on Windows the tests that need POSIX signals or a pty are skipped) and `--list-ports`.
 2. Make sure nothing else uses the port.
-3. Inspect the four cells and note any damage, especially around the soldered contacts. Record the room temperature.
-4. Start the batch in `tmux` with the command above (add `--no-open` if headless). Check that `results/run.log` shows `Device setpoints: charge 0.600 A to 4.200 V, cutoff 0.100 A` and no `WARNING:`.
-5. Swap cells at each prompt, about every 42 h, and inspect each cell while swapping.
-6. After the run, read `results/cells.csv`, each `results/<cell>/stats.txt`, the plots and any `WARNING:` lines in `run.log`. Check `flagged_cycles`: a flagged cycle may have been cut short by a contact problem; inspect its curve, then exclude it or re-test the cell, and say which in the report.
-7. Fill in the results table in `REPORT_NOTES.md`. Write the customer report using its outline, including:
+3. On Windows only, check the abort path once with the tester, since it has not run on Windows before: start `.venv\Scripts\python cycle_test.py --cycles 1 --discharge-time 1 --rest 10 --out check`, close the window during the charge, then confirm that `check\run.log` ends with `Aborted (console window closed); device stopped.` and the tester shows idle. Delete `check`.
+4. Inspect the four cells and note any damage, especially around the soldered contacts. Record the room temperature.
+5. Start the batch in `tmux` (on Windows: in a Windows Terminal, PowerShell or cmd window) with the command above (add `--no-open` if headless). Check that `results/run.log` shows `Device setpoints: charge 0.600 A to 4.200 V, cutoff 0.100 A` and no `WARNING:`.
+6. Swap cells at each prompt, about every 42 h, and inspect each cell while swapping.
+7. After the run, read `results/cells.csv`, each `results/<cell>/stats.txt`, the plots and any `WARNING:` lines in `run.log`. Check `flagged_cycles`: a flagged cycle may have been cut short by a contact problem; inspect its curve, then exclude it or re-test the cell, and say which in the report.
+8. Fill in the results table in `REPORT_NOTES.md`. Write the customer report using its outline, including:
    - the soldered-contact provenance note;
    - the 0.10 A charge cutoff;
    - the measurement caveats.
-8. Ask the customer for the datasheet / rated test conditions and the cell history, if not already known.
+9. Ask the customer for the datasheet / rated test conditions and the cell history, if not already known.
