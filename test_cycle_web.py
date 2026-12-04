@@ -142,6 +142,7 @@ class EncodingTest(unittest.TestCase):
         # Windows reads text files with its ANSI code page (cp1252) unless
         # told otherwise, so the page's "..." and middle dot arrived garbled.
         # A Latin-1 locale without UTF-8 mode does the same on macOS/Linux.
+        # The page must arrive byte for byte, also from a CRLF checkout.
         script = textwrap.dedent(
             """
             import locale, sys, urllib.request
@@ -157,8 +158,18 @@ class EncodingTest(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
-            intact = served == cw.index_path().read_bytes()
-            sys.stdout.write("intact" if intact else "garbled")
+            page = cw.index_path().read_bytes()
+            if served == page:
+                sys.stdout.write("intact")
+            else:
+                at = next(
+                    (i for i, (a, b) in enumerate(zip(served, page)) if a != b),
+                    min(len(served), len(page)),
+                )
+                sys.stdout.write(
+                    f"differs at byte {at}: served {served[at:at + 12]!r}, "
+                    f"file {page[at:at + 12]!r}"
+                )
             """
         )
         env = dict(os.environ, LC_ALL="en_US.ISO8859-1", PYTHONUTF8="0")

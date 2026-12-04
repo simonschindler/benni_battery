@@ -217,16 +217,15 @@ def make_server(
     state: LiveState, host: str = "127.0.0.1", port: int = 8765
 ) -> ThreadingHTTPServer:
     path = index_path()
-    # Explicit UTF-8: Windows would otherwise decode the page as cp1252.
-    index_html = (
-        path.read_text(encoding="utf-8") if path.exists() else "<h1>EBC-A20 live</h1>"
-    )
+    # Served byte for byte: no decoding, so neither Windows' cp1252 default
+    # nor a CRLF checkout changes the page.
+    index_html = path.read_bytes() if path.exists() else b"<h1>EBC-A20 live</h1>"
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             route = self.path.split("?", 1)[0]
             if route in ("/", "/index.html"):
-                self._send(200, "text/html; charset=utf-8", index_html.encode())
+                self._send(200, "text/html; charset=utf-8", index_html)
             elif route == "/api/state":
                 body = json.dumps(state.snapshot()).encode()
                 self._send(200, "application/json", body)
