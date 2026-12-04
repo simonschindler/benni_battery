@@ -403,6 +403,61 @@ def compute_stats(cycles: list[CycleSummary]) -> dict[str, float]:
     }
 
 
+def _format_hms(seconds: float) -> str:
+    total = int(seconds)
+    hours, remainder = divmod(total, 3600)
+    minutes, secs = divmod(remainder, 60)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+
+def format_status_line(
+    cycle: int,
+    total_cycles: int,
+    phase: str,
+    elapsed_s: float,
+    sample: Sample,
+) -> str:
+    return (
+        f"cycle {cycle}/{total_cycles} | {phase:<9} | {_format_hms(elapsed_s)} | "
+        f"{sample.voltage_v:.3f} V | {sample.current_a:.3f} A | "
+        f"{sample.capacity_mah:.0f} mAh"
+    )
+
+
+class Console:
+    def __init__(self):
+        self.is_tty = sys.stdout.isatty()
+        self._last_status = 0.0
+        self._width = 0
+
+    def log(self, message: str) -> None:
+        self._clear()
+        print(message)
+
+    def status(
+        self,
+        cycle: int,
+        total_cycles: int,
+        phase: str,
+        elapsed_s: float,
+        sample: Sample,
+    ) -> None:
+        if not self.is_tty:
+            return
+        now = time.monotonic()
+        if now - self._last_status < 1.0:
+            return
+        self._last_status = now
+        line = format_status_line(cycle, total_cycles, phase, elapsed_s, sample)
+        self._width = max(self._width, len(line))
+        print("\r" + line.ljust(self._width), end="", flush=True)
+
+    def _clear(self) -> None:
+        if self.is_tty and self._width:
+            print("\r" + " " * self._width + "\r", end="", flush=True)
+            self._width = 0
+
+
 def wait_for_battery(
     device,
     params: CycleParams,
@@ -439,9 +494,11 @@ def _run_phase(
     log=print,
     clock=time.monotonic,
     sleep=time.sleep,
+    on_sample=None,
 ) -> list[Sample]:
     device.send(start_frame)
     samples: list[Sample] = []
+    phase_start_t: float | None = None
     last_sync = clock()
     sync_minutes = 0
     deadline = clock() + params.phase_timeout_s
@@ -454,17 +511,26 @@ def _run_phase(
         for report in device.read_reports():
             if report.kind != kind or report.state not in ("active", "finished"):
                 continue
-            samples.append(
-                Sample(
-                    t=now - test_start,
-                    cycle=cycle,
-                    phase=phase,
-                    state=report.state,
-                    voltage_v=report.voltage_mv / 1000.0,
-                    current_a=report.current_ma / 1000.0,
-                    capacity_mah=float(report.capacity_mah),
-                )
+            sample = Sample(
+                t=now - test_start,
+                cycle=cycle,
+                phase=phase,
+                state=report.state,
+                voltage_v=report.voltage_mv / 1000.0,
+                current_a=report.current_ma / 1000.0,
+                capacity_mah=float(report.capacity_mah),
             )
+            samples.append(sample)
+            if phase_start_t is None:
+                phase_start_t = sample.t
+            if on_sample is not None:
+                on_sample(
+                    cycle,
+                    params.cycles,
+                    phase,
+                    sample.t - phase_start_t,
+                    sample,
+                )
             if report.cmd == finished_cmd:
                 log(
                     f"Cycle {cycle} {phase} finished: "
@@ -497,6 +563,8 @@ def run_cycle_test(
     sleep=time.sleep,
     require_battery=True,
     on_cycle=None,
+    on_phase=None,
+    on_sample=None,
 ) -> CycleResult:
     params.validate()
     if require_battery:
@@ -505,6 +573,8 @@ def run_cycle_test(
     test_start = clock()
     for cycle in range(1, params.cycles + 1):
         log(f"=== Cycle {cycle}/{params.cycles} ===")
+        if on_phase is not None:
+            on_phase(cycle, "charge")
         log("Charging")
         charge = _run_phase(
             device,
@@ -522,9 +592,14 @@ def run_cycle_test(
             log=log,
             clock=clock,
             sleep=sleep,
+            on_sample=on_sample,
         )
         result.samples.extend(charge)
+        if on_phase is not None:
+            on_phase(cycle, "rest")
         _rest(device, params.rest_s, log=log, clock=clock, sleep=sleep)
+        if on_phase is not None:
+            on_phase(cycle, "discharge")
         log("Discharging")
         discharge = _run_phase(
             device,
@@ -542,8 +617,11 @@ def run_cycle_test(
             log=log,
             clock=clock,
             sleep=sleep,
+            on_sample=on_sample,
         )
         result.samples.extend(discharge)
+        if on_phase is not None:
+            on_phase(cycle, "rest")
         _rest(device, params.rest_s, log=log, clock=clock, sleep=sleep)
         summary = summarize_cycle(cycle, charge, discharge)
         result.cycles.append(summary)
@@ -555,6 +633,44 @@ def run_cycle_test(
         if on_cycle is not None:
             on_cycle(result)
     return result
+
+
+def run_batch(
+    device,
+    params: CycleParams,
+    labels: list[str],
+    log=print,
+    gate=None,
+    on_cell_start=None,
+    on_cell_complete=None,
+    on_cycle=None,
+    on_phase=None,
+    on_sample=None,
+    require_battery=True,
+    clock=time.monotonic,
+    sleep=time.sleep,
+) -> list[CycleResult]:
+    results: list[CycleResult] = []
+    for index, label in enumerate(labels):
+        if index > 0 and gate is not None:
+            gate(index, label)
+        if on_cell_start is not None:
+            on_cell_start(index, label)
+        result = run_cycle_test(
+            device,
+            params,
+            log=log,
+            clock=clock,
+            sleep=sleep,
+            require_battery=require_battery,
+            on_cycle=on_cycle,
+            on_phase=on_phase,
+            on_sample=on_sample,
+        )
+        results.append(result)
+        if on_cell_complete is not None:
+            on_cell_complete(index, label, result)
+    return results
 
 
 class SerialDevice:
@@ -692,7 +808,12 @@ def list_serial_ports() -> None:
         print(f"{port.device}  {vid}:{pid}  {port.description}")
 
 
-def write_outputs(result: CycleResult, params: CycleParams, out_dir: Path) -> None:
+def write_outputs(
+    result: CycleResult,
+    params: CycleParams,
+    out_dir: Path,
+    rated_mah: float | None = None,
+) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     with (out_dir / "samples.csv").open("w", newline="") as fh:
         writer = csv.writer(fh)
@@ -762,12 +883,58 @@ def write_outputs(result: CycleResult, params: CycleParams, out_dir: Path) -> No
         f"{stats['first_discharge_capacity_mah']:.1f} / "
         f"{stats['last_discharge_capacity_mah']:.1f} mAh",
     ]
+    if rated_mah:
+        lines.append(
+            f"Mean discharge capacity vs rated {rated_mah:.0f} mAh: "
+            f"{stats['mean_discharge_capacity_mah'] / rated_mah * 100.0:.2f} %"
+        )
     (out_dir / "stats.txt").write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
     try:
         plot_results(result, out_dir)
     except ImportError:
         print("matplotlib not installed; skipping plots", file=sys.stderr)
+
+
+def write_cells_summary(
+    results: list[CycleResult],
+    labels: list[str],
+    rated_mah: float | None,
+    out_dir: Path,
+) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with (out_dir / "cells.csv").open("w", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(
+            [
+                "cell",
+                "cycles",
+                "mean_charge_capacity_mah",
+                "mean_discharge_capacity_mah",
+                "pct_of_rated",
+                "mean_coulombic_efficiency_pct",
+                "mean_energy_efficiency_pct",
+                "capacity_fade_pct",
+            ]
+        )
+        for label, result in zip(labels, results):
+            stats = compute_stats(result.cycles)
+            writer.writerow(
+                [
+                    label,
+                    len(result.cycles),
+                    f"{stats['mean_charge_capacity_mah']:.1f}",
+                    f"{stats['mean_discharge_capacity_mah']:.1f}",
+                    (
+                        f"{stats['mean_discharge_capacity_mah'] / rated_mah * 100:.2f}"
+                        if rated_mah
+                        else ""
+                    ),
+                    f"{stats['mean_coulombic_efficiency_pct']:.2f}",
+                    f"{stats['mean_energy_efficiency_pct']:.2f}",
+                    f"{stats['capacity_fade_pct']:.2f}",
+                ]
+            )
 
 
 def plot_results(result: CycleResult, out_dir: Path) -> None:
@@ -881,6 +1048,30 @@ def build_parser() -> argparse.ArgumentParser:
         help="Refuse to start below this battery voltage (V)",
     )
     parser.add_argument("--out", type=Path, default=Path("results"), help="Output directory")
+    parser.add_argument(
+        "--cells",
+        type=int,
+        default=1,
+        help="Number of cells to test in one batch (default 1)",
+    )
+    parser.add_argument(
+        "--labels",
+        help="Comma-separated cell labels; implies a batch, e.g. cellA,cellB,cellC,cellD",
+    )
+    parser.add_argument(
+        "--rated-mah",
+        type=float,
+        help="Advertised capacity in mAh, used to report percent of rated",
+    )
+    parser.add_argument(
+        "--web", action="store_true", help="Serve a live web UI on localhost"
+    )
+    parser.add_argument(
+        "--web-port", type=int, default=8765, help="Web UI port (default 8765)"
+    )
+    parser.add_argument(
+        "--no-open", action="store_true", help="Do not open the browser automatically"
+    )
     parser.add_argument("--simulate", action="store_true", help="Run against a fake device")
     parser.add_argument(
         "--sim-phase-seconds",
@@ -909,6 +1100,17 @@ def params_from_args(args: argparse.Namespace) -> CycleParams:
     )
 
 
+def labels_from_args(args: argparse.Namespace) -> list[str]:
+    if args.labels:
+        labels = [label.strip() for label in args.labels.split(",") if label.strip()]
+        if not labels:
+            raise ValueError("--labels must contain at least one label")
+        return labels
+    if args.cells > 1:
+        return [f"cell{index}" for index in range(1, args.cells + 1)]
+    return ["cell"]
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.list_ports:
@@ -917,9 +1119,11 @@ def main(argv: list[str] | None = None) -> int:
     params = params_from_args(args)
     try:
         params.validate()
+        labels = labels_from_args(args)
     except ValueError as error:
         print(f"Invalid parameters: {error}", file=sys.stderr)
         return 2
+    batch = len(labels) > 1
 
     if args.simulate:
         device = SimDevice(params, phase_seconds=args.sim_phase_seconds)
@@ -943,7 +1147,8 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         f"Device: {port_name}\n"
-        f"Cycles: {params.cycles}\n"
+        f"Cells: {', '.join(labels)}\n"
+        f"Cycles per cell: {params.cycles}\n"
         f"Charge: {params.charge_current_ma / 1000:.3f} A to "
         f"{params.charge_voltage_mv / 1000:.3f} V, cutoff "
         f"{params.charge_cutoff_current_ma / 1000:.3f} A\n"
@@ -957,20 +1162,112 @@ def main(argv: list[str] | None = None) -> int:
             print("Aborted.")
             return 1
 
-    result = None
+    state = None
+    if args.web:
+        from cycle_web import LiveState, start_server
+
+        state = LiveState()
+        state.start_batch(labels, params, rated_mah=args.rated_mah)
+        try:
+            server, _thread = start_server(state, port=args.web_port)
+        except OSError as error:
+            print(
+                f"Failed to start web server on port {args.web_port}: {error}",
+                file=sys.stderr,
+            )
+            return 2
+        url = f"http://127.0.0.1:{server.server_address[1]}/"
+        print(f"Live web UI: {url}")
+        if not args.no_open:
+            import webbrowser
+
+            webbrowser.open(url)
+
+    console = Console()
+
+    def on_phase(cycle: int, phase: str) -> None:
+        if state is not None:
+            state.set_phase(cycle, phase)
+
+    def on_sample(
+        cycle: int,
+        total_cycles: int,
+        phase: str,
+        elapsed_s: float,
+        sample: Sample,
+    ) -> None:
+        if state is not None:
+            state.add_sample(sample)
+        console.status(cycle, total_cycles, phase, elapsed_s, sample)
+
+    def on_cycle(result: CycleResult) -> None:
+        if state is not None:
+            state.set_cycles(result.cycles)
+
+    def cell_out_dir(label: str) -> Path:
+        return args.out / label if batch else args.out
+
+    def on_cell_start(index: int, label: str) -> None:
+        if state is not None:
+            state.start_cell(index, label)
+        console.log(f"\n=== Cell {label} ({index + 1}/{len(labels)}) ===")
+
+    def on_cell_complete(index: int, label: str, result: CycleResult) -> None:
+        if state is not None:
+            state.complete_cell(result)
+        out_dir = cell_out_dir(label)
+        write_outputs(result, params, out_dir, rated_mah=args.rated_mah)
+        console.log(f"Wrote results to {out_dir}")
+
+    def gate(index: int, label: str) -> None:
+        message = f"Cell {labels[index - 1]} done. Swap to {label}, then press Enter."
+        console.log(message)
+        if state is not None:
+            state.wait_for_swap(message)
+        if args.simulate:
+            if state is not None:
+                state.resume()
+            return
+        if not sys.stdin.isatty():
+            raise RuntimeError("Cell swap requires an interactive terminal")
+        try:
+            input()
+        except EOFError as error:
+            raise RuntimeError("Cell swap requires an interactive terminal") from error
+        if state is not None:
+            state.resume()
+
     try:
-        result = run_cycle_test(device, params)
+        results = run_batch(
+            device,
+            params,
+            labels,
+            log=console.log,
+            gate=gate if batch else None,
+            on_cell_start=on_cell_start,
+            on_cell_complete=on_cell_complete,
+            on_cycle=on_cycle,
+            on_phase=on_phase,
+            on_sample=on_sample,
+        )
     except KeyboardInterrupt:
+        if state is not None:
+            state.set_error("interrupted")
         print("\nInterrupted; stopping the device.", file=sys.stderr)
         return 130
     except (RuntimeError, TimeoutError) as error:
+        if state is not None:
+            state.set_error(str(error))
         print(f"Error: {error}", file=sys.stderr)
         return 1
     finally:
         device.close()
 
-    write_outputs(result, params, args.out)
-    print(f"\nWrote results to {args.out}")
+    if batch:
+        write_cells_summary(results, labels, args.rated_mah, args.out)
+        print(f"\nWrote batch summary to {args.out / 'cells.csv'}")
+    if state is not None:
+        state.finish()
     return 0
 
 

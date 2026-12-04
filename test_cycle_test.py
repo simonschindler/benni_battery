@@ -112,6 +112,44 @@ class StatsTest(unittest.TestCase):
         )
 
 
+class StatusLineTest(unittest.TestCase):
+    def test_format_status_line(self):
+        sample = ct.Sample(
+            t=3661.0,
+            cycle=2,
+            phase="discharge",
+            state="active",
+            voltage_v=3.82,
+            current_a=0.24,
+            capacity_mah=412.4,
+        )
+
+        line = ct.format_status_line(2, 5, "discharge", 3661.0, sample)
+
+        self.assertEqual(
+            line, "cycle 2/5 | discharge | 01:01:01 | 3.820 V | 0.240 A | 412 mAh"
+        )
+
+
+class BatchTest(unittest.TestCase):
+    def test_run_batch_gates_between_cells(self):
+        params = ct.CycleParams(cycles=1, rest_s=0.0)
+        device = ct.SimDevice(params, phase_seconds=0.02)
+        gates = []
+
+        results = ct.run_batch(
+            device,
+            params,
+            ["cell1", "cell2"],
+            log=lambda *_args: None,
+            gate=lambda index, label: gates.append((index, label)),
+        )
+
+        self.assertEqual(gates, [(1, "cell2")])
+        self.assertEqual(len(results), 2)
+        self.assertTrue(all(len(result.cycles) == 1 for result in results))
+
+
 class SimulatedRunTest(unittest.TestCase):
     def test_simulated_run_produces_cycles_and_samples(self):
         params = ct.CycleParams(cycles=2, rest_s=0.0)

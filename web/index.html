@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EBC-A20 live cycle test</title>
+<style>
+  :root {
+    --bg: #0f141b;
+    --panel: #161d27;
+    --line: #2a3340;
+    --text: #e6edf3;
+    --muted: #8fa3b8;
+    --volt: #4da3ff;
+    --amp: #ffb454;
+    --ok: #3fb950;
+    --warn: #d29922;
+    --err: #f85149;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 14px 20px;
+    border-bottom: 1px solid var(--line);
+    flex-wrap: wrap;
+  }
+  header h1 { font-size: 16px; margin: 0; font-weight: 600; }
+  .badge {
+    padding: 2px 9px;
+    border-radius: 999px;
+    background: var(--line);
+    color: var(--muted);
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: .04em;
+  }
+  .badge.running { background: #12351f; color: var(--ok); }
+  .badge.waiting { background: #3a2d0c; color: var(--warn); }
+  .badge.done { background: #12351f; color: var(--ok); }
+  .badge.error { background: #3d1416; color: var(--err); }
+  header .message { color: var(--warn); }
+  header .rated { margin-left: auto; color: var(--muted); }
+  main {
+    display: grid;
+    grid-template-columns: minmax(0, 1.6fr) minmax(340px, 1fr);
+    gap: 16px;
+    padding: 16px 20px 24px;
+  }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  section {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 14px 16px;
+  }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0 0 10px; }
+  .now { display: flex; gap: 22px; flex-wrap: wrap; margin-bottom: 12px; }
+  .now div { display: flex; flex-direction: column; }
+  .now .k { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .05em; }
+  .now .v { font-size: 18px; }
+  .readouts { display: flex; gap: 26px; margin-bottom: 12px; flex-wrap: wrap; }
+  .readouts div { display: flex; align-items: baseline; gap: 4px; }
+  .readouts span { font-size: 30px; font-variant-numeric: tabular-nums; }
+  .readouts small { color: var(--muted); font-size: 14px; }
+  #voltage { color: var(--volt); }
+  #current { color: var(--amp); }
+  canvas { width: 100%; height: 380px; display: block; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { text-align: right; padding: 5px 6px; border-bottom: 1px solid var(--line); }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: var(--muted); font-weight: 500; font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
+  .side h2:not(:first-child) { margin-top: 22px; }
+  .muted { color: var(--muted); }
+  .status-done { color: var(--ok); }
+  .status-running { color: var(--warn); }
+  .status-error { color: var(--err); }
+</style>
+</head>
+<body>
+<header>
+  <h1>EBC-A20 cycle test</h1>
+  <span id="status" class="badge">connecting</span>
+  <span id="message" class="message"></span>
+  <span id="rated" class="rated"></span>
+</header>
+<main>
+  <section>
+    <div class="now">
+      <div><span class="k">Cell</span><span id="cell" class="v">--</span></div>
+      <div><span class="k">Cycle</span><span id="cycle" class="v">--</span></div>
+      <div><span class="k">Phase</span><span id="phase" class="v">--</span></div>
+      <div><span class="k">Elapsed</span><span id="elapsed" class="v">--</span></div>
+    </div>
+    <div class="readouts">
+      <div><span id="voltage">--</span><small>V</small></div>
+      <div><span id="current">--</span><small>A</small></div>
+      <div><span id="capacity">--</span><small>mAh</small></div>
+    </div>
+    <canvas id="chart"></canvas>
+  </section>
+  <section class="side">
+    <h2>Current cell cycles</h2>
+    <table>
+      <thead><tr><th>Cycle</th><th>Charge mAh</th><th>Discharge mAh</th><th>Coulombic</th></tr></thead>
+      <tbody id="cur-cycles"></tbody>
+    </table>
+    <h2>Completed cells</h2>
+    <table>
+      <thead><tr><th>Cell</th><th>Cyc</th><th>Discharge mAh</th><th>% rated</th><th>Coulombic</th><th>Fade</th></tr></thead>
+      <tbody id="cells"></tbody>
+    </table>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+let lastSamplesKey = "";
+
+function fmt(value, digits = 0) {
+  return value === null || value === undefined ? "--" : Number(value).toFixed(digits);
+}
+
+function hms(seconds) {
+  const total = Math.max(0, Math.floor(seconds || 0));
+  const h = String(Math.floor(total / 3600)).padStart(2, "0");
+  const m = String(Math.floor((total % 3600) / 60)).padStart(2, "0");
+  const s = String(total % 60).padStart(2, "0");
+  return `${h}:${m}:${s}`;
+}
+
+function setStatus(status, message) {
+  const badge = $("status");
+  badge.textContent = status || "unknown";
+  badge.className = "badge " + (status || "");
+  $("message").textContent = message || "";
+}
+
+function renderCycles(cycles) {
+  const tbody = $("cur-cycles");
+  tbody.replaceChildren();
+  if (!cycles || cycles.length === 0) {
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 4;
+    td.className = "muted";
+    td.textContent = "no completed cycles yet";
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    return;
+  }
+  for (const cycle of cycles) {
+    const tr = document.createElement("tr");
+    const values = [
+      String(cycle.cycle),
+      fmt(cycle.charge_capacity_mah, 0),
+      fmt(cycle.discharge_capacity_mah, 0),
+      fmt(cycle.coulombic_efficiency_pct, 1) + "%",
+    ];
+    for (const value of values) {
+      const td = document.createElement("td");
+      td.textContent = value;
+      tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+  }
+}
+
+function renderCells(cells) {
+  const tbody = $("cells");
+  tbody.replaceChildren();
+  if (!cells || cells.length === 0) {
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 6;
+    td.className = "muted";
+    td.textContent = "no cells configured";
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    return;
+  }
+  for (const cell of cells) {
+    const tr = document.createElement("tr");
+    const status = document.createElement("span");
+    status.textContent = cell.status;
+    status.className = "status-" + cell.status;
+    const values = [
+      cell.label,
+      String(cell.cycles_completed),
+      cell.mean_discharge_capacity_mah !== undefined ? fmt(cell.mean_discharge_capacity_mah, 0) : "--",
+      cell.pct_of_rated !== undefined ? fmt(cell.pct_of_rated, 1) : "--",
+      cell.mean_coulombic_efficiency_pct !== undefined ? fmt(cell.mean_coulombic_efficiency_pct, 1) + "%" : "--",
+      cell.capacity_fade_pct !== undefined ? fmt(cell.capacity_fade_pct, 1) + "%" : "--",
+    ];
+    for (let index = 0; index < values.length; index += 1) {
+      const td = document.createElement("td");
+      if (index === 1 && cell.status !== "done") { td.appendChild(status); } else { td.textContent = values[index]; }
+      tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+  }
+}
+
+function drawChart(samples) {
+  const canvas = $("chart");
+  const dpr = window.devicePixelRatio || 1;
+  const rect = canvas.getBoundingClientRect();
+  const width = rect.width || 600;
+  const height = rect.height || 380;
+  canvas.width = width * dpr;
+  canvas.height = height * dpr;
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, width, height);
+
+  const margin = { left: 56, right: 58, top: 22, bottom: 36 };
+  const plotW = width - margin.left - margin.right;
+  const plotH = height - margin.top - margin.bottom;
+  if (plotW <= 0 || plotH <= 0) { return; }
+
+  const vMin = 2.5;
+  const vMax = 4.5;
+  let xMax = 0;
+  let iMax = 0.01;
+  for (const point of samples) {
+    xMax = Math.max(xMax, point[0]);
+    iMax = Math.max(iMax, point[2]);
+  }
+  xMax = Math.max(xMax / 3600, 1 / 3600);
+  iMax = Math.max(iMax * 1.15, 0.01);
+
+  const xOf = (seconds) => margin.left + (seconds / xMax) * plotW;
+  const yVolt = (volts) => margin.top + (1 - (volts - vMin) / (vMax - vMin)) * plotH;
+  const yAmp = (amps) => margin.top + (1 - amps / iMax) * plotH;
+
+  ctx.font = "11px ui-monospace, Menlo, monospace";
+  ctx.strokeStyle = "#2a3340";
+  ctx.fillStyle = "#8fa3b8";
+  ctx.lineWidth = 1;
+  for (let k = 0; k <= 4; k += 1) {
+    const gy = margin.top + (plotH * k) / 4;
+    ctx.beginPath();
+    ctx.moveTo(margin.left, gy);
+    ctx.lineTo(margin.left + plotW, gy);
+    ctx.stroke();
+    const volts = vMax - ((vMax - vMin) * k) / 4;
+    ctx.textAlign = "right";
+    ctx.fillText(volts.toFixed(1) + " V", margin.left - 8, gy + 4);
+    const amps = iMax * (1 - k / 4);
+    ctx.textAlign = "left";
+    ctx.fillText(amps.toFixed(2) + " A", margin.left + plotW + 8, gy + 4);
+    const hours = (xMax * k) / 4;
+    ctx.textAlign = "center";
+    ctx.fillText(hours.toFixed(1), margin.left + (plotW * k) / 4, margin.top + plotH + 20);
+  }
+  ctx.textAlign = "center";
+  ctx.fillText("Time (h)", margin.left + plotW / 2, height - 4);
+
+  if (samples.length === 0) {
+    ctx.fillStyle = "#8fa3b8";
+    ctx.textAlign = "center";
+    ctx.fillText("waiting for measurements…", margin.left + plotW / 2, margin.top + plotH / 2);
+    return;
+  }
+
+  const drawLine = (yFn, index, color) => {
+    ctx.beginPath();
+    for (let i = 0; i < samples.length; i += 1) {
+      const px = xOf(samples[i][0] / 3600);
+      const py = yFn(samples[i][index]);
+      if (i === 0) { ctx.moveTo(px, py); } else { ctx.lineTo(px, py); }
+    }
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+  };
+  drawLine(yVolt, 1, "#4da3ff");
+  drawLine(yAmp, 2, "#ffb454");
+
+  ctx.textAlign = "left";
+  ctx.fillStyle = "#4da3ff";
+  ctx.fillText("voltage", margin.left + 8, margin.top + 14);
+  ctx.fillStyle = "#ffb454";
+  ctx.fillText("current", margin.left + 78, margin.top + 14);
+}
+
+async function poll() {
+  try {
+    const response = await fetch("api/state", { cache: "no-store" });
+    if (!response.ok) { throw new Error("HTTP " + response.status); }
+    const state = await response.json();
+    setStatus(state.status, state.message);
+    $("rated").textContent = state.rated_mah ? "rated " + state.rated_mah + " mAh" : "";
+    const current = state.current;
+    if (current) {
+      $("cell").textContent = current.label;
+      $("cycle").textContent = current.cycle + "/" + state.total_cycles;
+      $("phase").textContent = current.phase || "--";
+      $("elapsed").textContent = hms(current.elapsed_s);
+      $("voltage").textContent = fmt(current.voltage_v, 3);
+      $("current").textContent = fmt(current.current_a, 3);
+      $("capacity").textContent = fmt(current.capacity_mah, 0);
+      const key = current.label + ":" + current.samples.length + ":" +
+        (current.samples.length ? current.samples[current.samples.length - 1][0] : 0);
+      if (key !== lastSamplesKey) {
+        lastSamplesKey = key;
+        drawChart(current.samples || []);
+      }
+      renderCycles(current.cycle_summaries || []);
+    }
+    renderCells(state.cells || []);
+  } catch (error) {
+    setStatus("error", "cannot reach the test process (" + error.message + ")");
+  }
+  setTimeout(poll, 1000);
+}
+
+window.addEventListener("resize", () => { lastSamplesKey = ""; });
+poll();
+</script>
+</body>
+</html>
