@@ -1,11 +1,17 @@
+import contextlib
+import http.client
+import io
 import json
 import os
+import socket
 import subprocess
 import sys
+import tempfile
 import textwrap
 import unittest
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 import cycle_test as ct
 import cycle_web as cw
@@ -135,6 +141,112 @@ class HttpTest(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)
+
+
+def network_address() -> str | None:
+    """This computer's IPv4 address on its default route, or None without one."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(("192.0.2.1", 9))  # TEST-NET-1; a UDP connect sends nothing
+            address = probe.getsockname()[0]
+    except OSError:
+        return None
+    if address.startswith("127.") or address == "0.0.0.0":
+        return None
+    return address
+
+
+def get(host: str, port: int, path: str = "/api/state") -> tuple[int, bytes]:
+    """GET without urllib's proxy settings, which could send a LAN address elsewhere."""
+    connection = http.client.HTTPConnection(host, port, timeout=10)
+    try:
+        connection.request("GET", path)
+        response = connection.getresponse()
+        return response.status, response.read()
+    finally:
+        connection.close()
+
+
+class WebHostTest(unittest.TestCase):
+    """--web-host sets the address the live web UI listens on."""
+
+    def run_with_web(self, *extra):
+        """Run a short simulated test with --web; (code, stdout, stderr, server)."""
+        servers = []
+        real_start_server = cw.start_server
+
+        def start_server(*args, **kwargs):
+            server, thread = real_start_server(*args, **kwargs)
+            servers.append(server)
+            # The CLI leaves the server running until the process exits.
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            return server, thread
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            cw, "start_server", start_server
+        ), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = ct.main(
+                [
+                    "--simulate",
+                    "--cycles", "1",
+                    "--rest", "0",
+                    "--sim-phase-seconds", "0.02",
+                    "--out", tmp,
+                    "--web", "--web-port", "0", "--no-open",
+                    *extra,
+                ]
+            )
+        server = servers[0] if servers else None
+        return code, stdout.getvalue(), stderr.getvalue(), server
+
+    def test_web_ui_listens_on_this_computer_only_by_default(self):
+        code, stdout, _stderr, server = self.run_with_web()
+        host, port = server.server_address[:2]
+
+        self.assertEqual(code, 0)
+        self.assertEqual(host, "127.0.0.1")
+        self.assertIn(f"Live web UI: http://127.0.0.1:{port}/", stdout)
+        self.assertNotIn("Shared on the network", stdout)
+
+    def test_web_host_0_0_0_0_listens_on_every_network(self):
+        code, stdout, _stderr, server = self.run_with_web("--web-host", "0.0.0.0")
+        host, port = server.server_address[:2]
+
+        self.assertEqual(code, 0)
+        self.assertEqual(host, "0.0.0.0")
+        # The browser on this computer opens the loopback address.
+        self.assertIn(f"Live web UI: http://127.0.0.1:{port}/", stdout)
+        self.assertIn("Shared on the network", stdout)
+
+    def test_web_host_0_0_0_0_serves_other_devices(self):
+        address = network_address()
+        if address is None:
+            self.skipTest("this computer has no network address")
+        _code, _stdout, _stderr, server = self.run_with_web("--web-host", "0.0.0.0")
+
+        status, body = get(address, server.server_address[1])
+
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["status"], "done")
+
+    def test_web_url_names_a_specific_web_host(self):
+        # For example the Tailscale address: the server listens there alone,
+        # so 127.0.0.1 would not reach it.
+        address = network_address()
+        if address is None:
+            self.skipTest("this computer has no network address")
+        _code, stdout, _stderr, server = self.run_with_web("--web-host", address)
+
+        self.assertIn(f"Live web UI: http://{address}:{server.server_address[1]}/", stdout)
+
+    def test_unusable_web_host_stops_before_the_test_starts(self):
+        code, _stdout, stderr, server = self.run_with_web("--web-host", "192.0.2.1")
+
+        self.assertEqual(code, 2)
+        self.assertIsNone(server)
+        self.assertIn("Failed to start web server on 192.0.2.1:0", stderr)
 
 
 class EncodingTest(unittest.TestCase):

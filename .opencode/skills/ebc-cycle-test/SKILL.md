@@ -68,7 +68,7 @@ Match the advertised test conditions; a typical 18650 rating is a 0.2C discharge
 
 ## Live web UI and status
 
-- `--web` serves `http://127.0.0.1:8765/` (`--web-port` to change, `--no-open` to suppress the browser). It shows the current cell's live V/I chart (including rests) and cycle table, plus a cells table with the reported-cycle mean and percent of rated. It stops when the process exits. From another machine: `ssh -L 8765:127.0.0.1:8765 <host>`.
+- `--web` serves `http://127.0.0.1:8765/` (`--web-port` to change, `--no-open` to suppress the browser). It shows the current cell's live V/I chart (including rests) and cycle table, plus a cells table with the reported-cycle mean and percent of rated. It stops when the process exits. The page is read-only. It listens on this computer only unless `--web-host` is given: `--web-host 0.0.0.0` shares it on every network the computer is on (Tailscale, LAN), `--web-host <address>` on that address only, and the run exits with code 2 if the address cannot be used. Without `--web-host`, from another machine: `ssh -L 8765:127.0.0.1:8765 <host>`.
 - In a terminal the CLI shows a live line:
   `cycle 2/5 | discharge | 01:23:45 | 3.820 V | 0.240 A | 412 mAh`
 - Keep the computer awake during long runs: macOS `caffeinate -dimsu <command>`, Linux `systemd-inhibit --what=idle:sleep <command>`.

@@ -1,1 +1,1 @@
-cycle_test.py --cells 4 --cycles 5 --conditioning-cycles 2 --charge-current 0.6 --charge-voltage 4.2 --charge-cutoff-current 0.1 --discharge-current 0.24 --discharge-cutoff-voltage 2.75 --rest 3600 --rated-mah 1200 --out results --web
+cycle_test.py --cells 4 --cycles 5 --conditioning-cycles 2 --charge-current 0.6 --charge-voltage 4.2 --charge-cutoff-current 0.1 --discharge-current 0.24 --discharge-cutoff-voltage 2.75 --rest 3600 --rated-mah 1200 --out results --web --web-host 0.0.0.0

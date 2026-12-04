@@ -95,7 +95,7 @@ caffeinate -dimsu .venv/bin/python cycle_test.py --cells 4 --cycles 5 \
   --conditioning-cycles 2 \
   --charge-current 0.6 --charge-voltage 4.2 --charge-cutoff-current 0.1 \
   --discharge-current 0.24 --discharge-cutoff-voltage 2.75 \
-  --rest 3600 --rated-mah 1200 --out results --web
+  --rest 3600 --rated-mah 1200 --out results --web --web-host 0.0.0.0
 ```
 
 Command (Windows PowerShell; in cmd end the lines with `^` instead of a backtick):
@@ -105,7 +105,7 @@ Command (Windows PowerShell; in cmd end the lines with `^` instead of a backtick
   --conditioning-cycles 2 `
   --charge-current 0.6 --charge-voltage 4.2 --charge-cutoff-current 0.1 `
   --discharge-current 0.24 --discharge-cutoff-voltage 2.75 `
-  --rest 3600 --rated-mah 1200 --out results --web
+  --rest 3600 --rated-mah 1200 --out results --web --web-host 0.0.0.0
 ```
 
 - Keep the computer awake for the whole batch:
@@ -114,9 +114,11 @@ Command (Windows PowerShell; in cmd end the lines with `^` instead of a backtick
   - Windows: the script blocks idle sleep itself. Keep a laptop on mains power with the lid open (or set the lid action to "Do nothing"), and pause Windows Update for the length of the batch (Settings → Windows Update → Pause updates): an update restart ends the run without a clean stop.
 - Run the batch inside `tmux` (`tmux new -s ebc`; detach with Ctrl-b d; reattach with `tmux attach -t ebc`). The batch then survives a closed terminal or SSH session. The swap prompt needs an interactive terminal.
   - Windows has no tmux. Run the batch in Windows Terminal, PowerShell or cmd (not Git Bash) and leave the window open: closing it stops the tester cleanly but ends the batch.
-- `--web` serves `http://127.0.0.1:8765/` on localhost only. It shows a live V/I chart, the current cell's cycles and a completed-cells table.
+- `--web` serves the live web UI at `http://127.0.0.1:8765/`. It shows a live V/I chart, the current cell's cycles and a completed-cells table. The page only displays data; it cannot control the tester.
+  - `--web-host 0.0.0.0` (in the commands above) shares it on every network the computer is on, Tailscale included. On another device in the tailnet open `http://<tailscale-ip>:8765/`; `tailscale ip -4` on the test computer prints the address. Devices on the same LAN or Wi-Fi can open it too. `--web-host <tailscale-ip>` shares it on the tailnet only, but the run then refuses to start while Tailscale is down. Without `--web-host` it listens on this computer only.
+  - Windows asks on the first shared run whether Python may accept incoming connections: click Allow access with Private networks ticked (Tailscale marks its network private; this needs admin rights). macOS asks the same if its firewall is on.
   - Add `--no-open` on a headless machine.
-  - From another machine: `ssh -L 8765:127.0.0.1:8765 <host>`, then open the same URL.
+  - Without `--web-host`, from another machine over SSH: `ssh -L 8765:127.0.0.1:8765 <host>`, then open `http://127.0.0.1:8765/`.
   - The web UI only lives while the process runs; results persist in `results/`.
 - Between cells the CLI prints `Cell cell1 done. Swap to cell2, then press Enter.` and waits. Swap the physical cell, inspect it, then press Enter. A failed cell shows `Cell cell1 failed: <reason>. …` instead.
 - Expected duration: each cycle takes about 8–9 h (about 2 h charge, 1 h rest, about 5 h discharge, 1 h rest), so about 42 h per cell and about 7–8 days for all 4 cells, plus the time a swap waits for a person.
@@ -180,7 +182,7 @@ Simulate without hardware:
 2. Make sure nothing else uses the port.
 3. On Windows only, check the abort path once with the tester, since it has not run on Windows before: start `.venv\Scripts\python cycle_test.py --cycles 1 --discharge-time 1 --rest 10 --out check`, close the window during the charge, then confirm that `check\run.log` ends with `Aborted (console window closed); device stopped.` and the tester shows idle. Delete `check`.
 4. Inspect the four cells and note any damage, especially around the soldered contacts. Record the room temperature.
-5. Start the batch in `tmux` (on Windows: in a Windows Terminal, PowerShell or cmd window) with the command above (add `--no-open` if headless). Check that `results/run.log` shows `Device setpoints: charge 0.600 A to 4.200 V, cutoff 0.100 A` and no `WARNING:`.
+5. Start the batch in `tmux` (on Windows: in a Windows Terminal, PowerShell or cmd window) with the command above (add `--no-open` if headless). Check that `results/run.log` shows `Device setpoints: charge 0.600 A to 4.200 V, cutoff 0.100 A` and no `WARNING:`. Open `http://<tailscale-ip>:8765/` on another tailnet device to check the sharing (on Windows, allow Python through the firewall first).
 6. Swap cells at each prompt, about every 42 h, and inspect each cell while swapping.
 7. After the run, read `results/cells.csv`, each `results/<cell>/stats.txt`, the plots and any `WARNING:` lines in `run.log`. Check `flagged_cycles`: a flagged cycle may have been cut short by a contact problem; inspect its curve, then exclude it or re-test the cell, and say which in the report.
 8. Fill in the results table in `REPORT_NOTES.md`. Write the customer report using its outline, including:

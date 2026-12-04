@@ -1779,7 +1779,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Advertised capacity in mAh, used to report percent of rated",
     )
     parser.add_argument(
-        "--web", action="store_true", help="Serve a live web UI on localhost"
+        "--web",
+        action="store_true",
+        help="Serve a live web UI (on this computer only unless --web-host is set)",
+    )
+    parser.add_argument(
+        "--web-host",
+        default="127.0.0.1",
+        help=(
+            "Address the web UI listens on (default 127.0.0.1: this computer only). "
+            "0.0.0.0 shares it on every network this computer is on, Tailscale "
+            "included; an address of this computer, such as its Tailscale IP, "
+            "shares it on that network only"
+        ),
     )
     parser.add_argument(
         "--web-port", type=int, default=8765, help="Web UI port (default 8765)"
@@ -2061,16 +2073,25 @@ def main(argv: list[str] | None = None) -> int:
         state = LiveState()
         state.start_batch(labels, params, rated_mah=args.rated_mah)
         try:
-            server, _server_thread = start_server(state, port=args.web_port)
+            server, _server_thread = start_server(
+                state, host=args.web_host, port=args.web_port
+            )
         except OSError as error:
             device.close()
             print(
-                f"Failed to start web server on port {args.web_port}: {error}",
+                f"Failed to start web server on {args.web_host}:{args.web_port}: {error}",
                 file=sys.stderr,
             )
             return 2
-        url = f"http://127.0.0.1:{server.server_address[1]}/"
+        host, web_port = server.server_address[:2]
+        every_network = host == "0.0.0.0"
+        url = f"http://{'127.0.0.1' if every_network else host}:{web_port}/"
         print(f"Live web UI: {url}")
+        if every_network:
+            print(
+                f"Shared on the network: open http://<this computer's address>:{web_port}/ "
+                "on another device. For Tailscale, `tailscale ip -4` prints the address."
+            )
         if not args.no_open:
             import webbrowser
 
