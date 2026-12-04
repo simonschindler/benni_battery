@@ -53,12 +53,16 @@ The producer **soldered cables directly to the cell contacts instead of using a 
 
 Per cell, from `results/<cell>/stats.txt` and `results/cells.csv`:
 
-| Cell | Mean discharge (mAh) | Std (mAh) | % of 1200 mAh | Coulombic eff. (%) | Energy eff. (%) | Capacity fade (%) |
+| Cell | Mean discharge (mAh) | Std (mAh) | % of 1200 mAh | Coulombic eff. (%) | Energy eff. (%) | Capacity change (%) |
 | ---- | -------------------- | --------- | ------------- | ------------------ | --------------- | ----------------- |
 | cell1 | | | | | | |
 | cell2 | | | | | | |
 | cell3 | | | | | | |
 | cell4 | | | | | | |
+
+Capacity change runs from cycle 3 to cycle 5; negative means the capacity dropped.
+
+Before filling in the table, check `flagged_cycles` in `cells.csv` and the `WARNING:` lines in `run.log`. The tester also ends a phase when a contact opens, and with soldered leads that is plausible. A flagged cycle may have been cut short: inspect its curve, then exclude it or re-test the cell, and state which in the report.
 
 Attach or reference `curves.png` and `capacity_vs_cycle.png` per cell. `samples.csv` also holds the rest periods, which show how far the voltage relaxes after charge and recovers after discharge.
 

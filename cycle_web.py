@@ -55,6 +55,7 @@ def _cycle_dict(cycle: CycleSummary) -> dict[str, float]:
         "discharge_energy_wh": round(cycle.discharge_energy_wh, 4),
         "coulombic_efficiency_pct": round(cycle.coulombic_efficiency_pct, 3),
         "energy_efficiency_pct": round(cycle.energy_efficiency_pct, 3),
+        "flags": cycle.flags,
     }
 
 
@@ -71,20 +72,22 @@ def _cell_summary(
     reported = reported_cycles(cell.cycles, params) if params else cell.cycles
     if reported:
         stats = compute_stats(reported)
-        for key in (
+        keys = [
             "mean_charge_capacity_mah",
-            "std_charge_capacity_mah",
             "mean_discharge_capacity_mah",
-            "std_discharge_capacity_mah",
             "mean_charge_energy_wh",
             "mean_discharge_energy_wh",
             "mean_coulombic_efficiency_pct",
             "mean_energy_efficiency_pct",
-        ):
+        ]
+        if len(reported) > 1:  # spread and change need two cycles
+            keys += [
+                "std_charge_capacity_mah",
+                "std_discharge_capacity_mah",
+                "capacity_change_pct",
+            ]
+        for key in keys:
             data[key] = round(stats[key], 3)
-        if len(reported) > 1:
-            # Fade needs at least two reported cycles.
-            data["capacity_fade_pct"] = round(stats["capacity_fade_pct"], 3)
         if rated_mah:
             data["pct_of_rated"] = round(
                 stats["mean_discharge_capacity_mah"] / rated_mah * 100.0, 2

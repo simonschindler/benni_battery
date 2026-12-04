@@ -1,8 +1,15 @@
 import contextlib
 import csv
 import dataclasses
+import importlib.util
 import io
+import os
+import signal
+import subprocess
+import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -39,7 +46,7 @@ CHARGE_CMDS = {"idle": 0x02, "active": 0x0C, "finished": 0x16}
 DISCHARGE_CMDS = {"idle": 0x00, "active": 0x0A, "finished": 0x14}
 
 
-def charge_report(state, capacity_mah, current_ma=300, voltage_mv=4150, cutoff_ma=100):
+def charge_report(state, capacity_mah, current_ma=110, voltage_mv=4200, cutoff_ma=100):
     return ct.Report(
         cmd=CHARGE_CMDS[state],
         state=state,
@@ -53,7 +60,7 @@ def charge_report(state, capacity_mah, current_ma=300, voltage_mv=4150, cutoff_m
     )
 
 
-def discharge_report(state, capacity_mah, current_ma=240, voltage_mv=3700):
+def discharge_report(state, capacity_mah, current_ma=240, voltage_mv=2760):
     return ct.Report(
         cmd=DISCHARGE_CMDS[state],
         state=state,
@@ -92,8 +99,10 @@ class ScriptedDevice:
     """Device double: each Start command plays the next scripted reaction.
 
     A reaction is a list of report batches. One batch is returned per read and
-    the last batch repeats, like the real device streaming its final state.
-    Stop switches to idle reports of the mode that was running.
+    the last batch repeats, like the real device streaming its final state,
+    except that a "finished" report is sent once and then becomes the idle
+    report of its mode, as on the EBC-A20. Stop switches to idle reports of
+    the mode that was running.
     """
 
     def __init__(self, reactions, initial=None):
@@ -111,7 +120,9 @@ class ScriptedDevice:
     def read_reports(self):
         if len(self.batches) > 1:
             return list(self.batches.pop(0))
-        return list(self.batches[0])
+        batch = self.batches[0]
+        self.batches = [[idle_of(r) if r.state == "finished" else r for r in batch]]
+        return list(batch)
 
     def reset_input(self):
         pass
@@ -274,13 +285,13 @@ class SetpointTest(unittest.TestCase):
 
 
 class PhaseRobustnessTest(unittest.TestCase):
-    def run_one_cycle(self, reactions, **params):
+    def run_one_cycle(self, reactions, log=quiet, **params):
         device = ScriptedDevice(reactions)
         clock = FakeClock()
         result = ct.run_cycle_test(
             device,
             ct.CycleParams(cycles=1, rest_s=0, charge_cutoff_current_ma=100, **params),
-            log=quiet,
+            log=log,
             clock=clock,
             sleep=clock.sleep,
             require_battery=False,
@@ -312,11 +323,38 @@ class PhaseRobustnessTest(unittest.TestCase):
         self.assertEqual(result.cycles[0].charge_capacity_mah, 120)
 
     def test_charge_that_finishes_before_any_active_report_still_completes(self):
-        _device, result = self.run_one_cycle(
+        # "finished" arrives within the stale-report grace window and is sent
+        # once; the idle reports that follow confirm the phase really ended.
+        device, result = self.run_one_cycle(
             [[[charge_report("finished", 3)]], DISCHARGE_OK]
         )
 
         self.assertEqual(len(result.cycles), 1)
+        self.assertEqual(
+            commands(device), [ct.CMD_START_CV_CHARGE, ct.CMD_START_CC_DISCHARGE]
+        )
+        self.assertIn("charge ended early", result.cycles[0].flags)
+
+    def test_charge_cut_short_is_logged_and_flagged(self):
+        charge = [
+            [charge_report("active", 0, current_ma=600)],
+            [charge_report("active", 50, current_ma=450)],
+            [charge_report("finished", 60, current_ma=0)],
+        ]
+        messages = []
+
+        _device, result = self.run_one_cycle(
+            [charge, DISCHARGE_OK],
+            log=messages.append,
+            discharge_current_ma=240,
+            discharge_cutoff_voltage_mv=2750,
+        )
+
+        self.assertIn("charge ended early", result.cycles[0].flags)
+        self.assertNotIn("discharge", result.cycles[0].flags)
+        warnings = [m for m in messages if m.startswith("WARNING")]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("cycle 1 charge", warnings[0])
 
     def test_charge_ends_when_device_goes_idle_without_finished_report(self):
         # The EBC-A20 sends a single "finished" frame, then idle reports. If
@@ -351,11 +389,27 @@ class PhaseRobustnessTest(unittest.TestCase):
             [
                 ct.CMD_START_CV_CHARGE,
                 ct.CMD_STOP,
+                ct.CMD_CONNECT,
                 ct.CMD_START_CV_CHARGE,
                 ct.CMD_START_CC_DISCHARGE,
             ],
         )
         self.assertEqual(result.cycles[0].charge_capacity_mah, 120)
+
+    def test_silent_tester_fails_the_cell_within_minutes(self):
+        silent = [[charge_report("active", 0)], [charge_report("active", 10)], []]
+        clock = FakeClock()
+
+        with self.assertRaisesRegex(ct.CellFailed, "no reports"):
+            ct.run_cycle_test(
+                ScriptedDevice([silent]),
+                ct.CycleParams(cycles=1, rest_s=0),
+                log=quiet,
+                clock=clock,
+                sleep=clock.sleep,
+                require_battery=False,
+            )
+        self.assertLess(clock(), 600)
 
     def test_rest_records_voltage_samples(self):
         params = ct.CycleParams(cycles=1, rest_s=0.1)
@@ -378,6 +432,9 @@ class BatteryWaitTest(unittest.TestCase):
             def reset_input(self):
                 self.stale = []
 
+            def send(self, frame):
+                pass
+
             def read_reports(self):
                 if self.stale:
                     stale, self.stale = self.stale, []
@@ -391,6 +448,241 @@ class BatteryWaitTest(unittest.TestCase):
         )
 
         self.assertEqual(voltage, 3700)
+
+    def battery_after(self, seconds, clock):
+        """Device whose cell is connected only ``seconds`` into the wait."""
+
+        class LateBattery:
+            def __init__(self):
+                self.sent = []
+
+            def send(self, frame):
+                self.sent.append(bytes(frame))
+
+            def reset_input(self):
+                pass
+
+            def read_reports(self):
+                voltage = 3700 if clock() >= seconds else 0
+                return [discharge_report("idle", 0, current_ma=0, voltage_mv=voltage)]
+
+        return LateBattery()
+
+    def test_battery_wait_sends_connect_first(self):
+        clock = FakeClock()
+        device = self.battery_after(0, clock)
+
+        ct.wait_for_battery(device, ct.CycleParams(), log=quiet, clock=clock, sleep=clock.sleep)
+
+        self.assertEqual(device.sent, [ct.connect_frame()])
+        self.assertGreaterEqual(clock(), ct.CONNECT_SETTLE_S)
+
+    def test_wait_fails_after_connect_timeout(self):
+        clock = FakeClock()
+
+        with self.assertRaises(ct.CellFailed):
+            ct.wait_for_battery(
+                self.battery_after(100, clock),
+                ct.CycleParams(),
+                log=quiet,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+        self.assertLess(clock(), 100)
+
+    def test_patient_wait_outlasts_connect_timeout_and_reminds(self):
+        clock = FakeClock()
+        logs = []
+
+        voltage = ct.wait_for_battery(
+            self.battery_after(100, clock),
+            ct.CycleParams(),
+            log=logs.append,
+            clock=clock,
+            sleep=clock.sleep,
+            patient=True,
+        )
+
+        self.assertEqual(voltage, 3700)
+        self.assertTrue(any("No battery detected" in line for line in logs))
+
+    def silent_tester(self, seconds, clock, needs_connect=True):
+        """Tester that sends nothing until ``seconds`` into the wait.
+
+        With ``needs_connect`` it then streams only after the next Connect,
+        like a tester that was reset or lost the link; otherwise it resumes
+        on its own. Its cell is connected throughout.
+        """
+
+        class SilentTester:
+            def __init__(self):
+                self.sent = []
+                self.streaming = False
+
+            def send(self, frame):
+                self.sent.append(bytes(frame))
+                if bytes(frame) == ct.connect_frame() and clock() >= seconds:
+                    self.streaming = True
+
+            def reset_input(self):
+                pass
+
+            def read_reports(self):
+                if not (self.streaming or (not needs_connect and clock() >= seconds)):
+                    return []
+                return [discharge_report("idle", 0, current_ma=0, voltage_mv=3700)]
+
+        return SilentTester()
+
+    def test_wait_resends_connect_until_a_silent_tester_answers(self):
+        # A tester reset by a power blip, or a cable bumped during a swap,
+        # streams nothing until it gets another Connect.
+        clock = FakeClock()
+        device = self.silent_tester(10, clock)
+
+        voltage = ct.wait_for_battery(
+            device, ct.CycleParams(), log=quiet, clock=clock, sleep=clock.sleep
+        )
+
+        self.assertEqual(voltage, 3700)
+        self.assertGreater(device.sent.count(ct.connect_frame()), 1)
+        # Start must not follow the Connect that woke the tester back-to-back.
+        self.assertGreaterEqual(clock(), 10 + ct.CONNECT_SETTLE_S)
+
+    def test_patient_reminder_blames_the_tester_when_it_is_silent(self):
+        clock = FakeClock()
+        logs = []
+
+        ct.wait_for_battery(
+            self.silent_tester(150, clock, needs_connect=False),
+            ct.CycleParams(),
+            log=logs.append,
+            clock=clock,
+            sleep=clock.sleep,
+            patient=True,
+        )
+
+        reminders = [line for line in logs if "waiting" in line]
+        self.assertEqual(len(reminders), 2, logs)
+        for line in reminders:
+            self.assertIn("No reports from the tester", line)
+
+    def test_wait_failure_blames_the_tester_when_it_is_silent(self):
+        clock = FakeClock()
+
+        with self.assertRaises(ct.CellFailed) as caught:
+            ct.wait_for_battery(
+                self.silent_tester(1000, clock),
+                ct.CycleParams(),
+                log=quiet,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+
+        self.assertIn("No reports from the tester", str(caught.exception))
+
+
+class SwapPromptTest(unittest.TestCase):
+    def test_prompt_needs_a_terminal(self):
+        with self.assertRaisesRegex(RuntimeError, "interactive terminal"):
+            ct.wait_for_enter(io.StringIO("\n"))
+
+    @unittest.skipUnless(
+        hasattr(os, "openpty") and importlib.util.find_spec("termios"),
+        "needs a POSIX terminal",
+    )
+    def test_enter_typed_before_the_prompt_is_ignored(self):
+        master, slave = os.openpty()
+        stream = os.fdopen(slave, "r", encoding="utf-8")
+        answered = threading.Event()
+
+        def prompt():
+            ct.wait_for_enter(stream)
+            answered.set()
+
+        try:
+            os.write(master, b"\n")  # Enter pressed during the run
+            threading.Thread(target=prompt, daemon=True).start()
+            self.assertFalse(answered.wait(0.5), "an earlier Enter answered the prompt")
+            os.write(master, b"\n")
+            self.assertTrue(answered.wait(5))
+        finally:
+            stream.close()
+            os.close(master)
+
+
+def phase_samples(phase, values, step_s=2.0):
+    """Active samples of one phase, then the device's "finished" sample.
+
+    ``values`` are currents in A for a charge, voltages in V for a discharge.
+    """
+    samples = []
+    for index, value in enumerate(values):
+        charge = phase == "charge"
+        samples.append(
+            ct.Sample(
+                t=index * step_s,
+                cycle=1,
+                phase=phase,
+                state="active",
+                voltage_v=4.2 if charge else value,
+                current_a=value if charge else 0.24,
+                capacity_mah=float(index),
+            )
+        )
+    end = dataclasses.replace(samples[-1], t=samples[-1].t + 1.0, state="finished")
+    return samples + [end]
+
+
+class EarlyEndTest(unittest.TestCase):
+    params = ct.CycleParams(charge_cutoff_current_ma=100, discharge_cutoff_voltage_mv=2750)
+
+    def problem(self, phase, values, step_s=2.0, params=None):
+        return ct.phase_end_problem(
+            phase, phase_samples(phase, values, step_s), params or self.params
+        )
+
+    def test_charge_ending_at_cutoff_is_normal(self):
+        self.assertEqual(self.problem("charge", [0.6, 0.3, 0.12, 0.11, 0.11]), "")
+
+    def test_charge_cut_short_is_flagged(self):
+        problem = self.problem("charge", [0.6, 0.6, 0.6, 0.45, 0.40, 0.30])
+
+        self.assertIn("0.450 A", problem)
+        self.assertIn("0.100 A", problem)
+
+    def test_glitch_report_just_before_the_end_does_not_hide_a_cut_short_charge(self):
+        self.assertNotEqual(self.problem("charge", [0.6, 0.35, 0.30, 0.0]), "")
+
+    def test_cutoff_below_device_minimum_is_judged_against_applied_cutoff(self):
+        params = ct.CycleParams(charge_cutoff_current_ma=60)
+
+        self.assertEqual(
+            self.problem("charge", [0.3, 0.2, 0.13, 0.12, 0.11], params=params), ""
+        )
+
+    def test_discharge_ending_at_cutoff_is_normal(self):
+        self.assertEqual(self.problem("discharge", [3.6, 3.0, 2.85, 2.8, 2.77, 2.76]), "")
+
+    def test_discharge_cut_short_is_flagged(self):
+        problem = self.problem("discharge", [3.8, 3.75, 3.7, 3.65, 3.62, 3.6])
+
+        self.assertIn("3.650 V", problem)
+        self.assertIn("2.750 V", problem)
+
+    def test_discharge_ended_by_its_time_limit_is_normal(self):
+        params = ct.CycleParams(discharge_cutoff_voltage_mv=2750, discharge_cutoff_min=2)
+
+        self.assertEqual(
+            self.problem("discharge", [4.1, 4.05, 4.03], step_s=60, params=params), ""
+        )
+
+    def test_phase_without_active_report_is_flagged(self):
+        finished = dataclasses.replace(
+            phase_samples("charge", [0.1])[-1], state="finished"
+        )
+
+        self.assertNotEqual(ct.phase_end_problem("charge", [finished], self.params), "")
 
 
 class TimeoutParamsTest(unittest.TestCase):
@@ -429,7 +721,7 @@ def cycle(number, discharge_mah, charge_mah=None):
 
 
 class StatsTest(unittest.TestCase):
-    def test_compute_stats_reports_mean_and_fade(self):
+    def test_compute_stats_reports_mean_and_capacity_change(self):
         cycles = [
             ct.CycleSummary(
                 cycle=1,
@@ -455,7 +747,8 @@ class StatsTest(unittest.TestCase):
 
         self.assertAlmostEqual(stats["mean_charge_capacity_mah"], 980.0)
         self.assertAlmostEqual(stats["mean_discharge_capacity_mah"], 960.0)
-        self.assertAlmostEqual(stats["capacity_fade_pct"], -4.081632, places=4)
+        # Negative means the capacity dropped from the first to the last cycle.
+        self.assertAlmostEqual(stats["capacity_change_pct"], -4.081632, places=4)
         self.assertAlmostEqual(
             stats["mean_coulombic_efficiency_pct"], 97.958333, places=4
         )
@@ -481,14 +774,14 @@ class StatsTest(unittest.TestCase):
         self.assertEqual(row["mean_discharge_capacity_mah"], "1010.0")
         self.assertEqual(row["std_discharge_capacity_mah"], "10.0")
         self.assertEqual(row["pct_of_rated"], "84.17")
-        self.assertEqual(row["capacity_fade_pct"], "2.00")
+        self.assertEqual(row["capacity_change_pct"], "2.00")
 
     def two_cycle_result(self):
         result = ct.CycleResult(cycles=[cycle(1, 900), cycle(2, 950)])
         result.status = "complete"
         return result
 
-    def test_cells_summary_leaves_fade_blank_for_a_single_reported_cycle(self):
+    def test_cells_summary_leaves_spread_and_change_blank_for_a_single_reported_cycle(self):
         params = ct.CycleParams(cycles=2, conditioning_cycles=1)
         with tempfile.TemporaryDirectory() as tmp:
             ct.write_cells_summary(
@@ -498,9 +791,10 @@ class StatsTest(unittest.TestCase):
                 row = next(csv.DictReader(fh))
 
         self.assertEqual(row["mean_discharge_capacity_mah"], "950.0")
-        self.assertEqual(row["capacity_fade_pct"], "")
+        self.assertEqual(row["std_discharge_capacity_mah"], "")
+        self.assertEqual(row["capacity_change_pct"], "")
 
-    def test_stats_file_has_no_fade_from_a_single_reported_cycle(self):
+    def test_stats_file_has_no_spread_or_change_from_a_single_reported_cycle(self):
         params = ct.CycleParams(cycles=2, conditioning_cycles=1)
         with tempfile.TemporaryDirectory() as tmp:
             ct.write_outputs(
@@ -508,8 +802,9 @@ class StatsTest(unittest.TestCase):
             )
             text = (Path(tmp) / "stats.txt").read_text()
 
-        self.assertIn("Mean discharge capacity: 950.0", text)
-        self.assertNotIn("Capacity fade", text)
+        self.assertIn("Mean discharge capacity: 950.0 mAh (n=1)", text)
+        self.assertNotIn("+/-", text)
+        self.assertNotIn("Capacity change", text)
 
     def test_stats_file_reports_post_conditioning_mean(self):
         params = ct.CycleParams(cycles=5, conditioning_cycles=2)
@@ -523,6 +818,7 @@ class StatsTest(unittest.TestCase):
         self.assertIn("1010.0", mean_line)
         self.assertIn("10.0", mean_line)
         self.assertTrue(any("3-5" in l for l in lines))
+        self.assertIn("Capacity change (cycle 3 to 5): 2.00 %", lines)
 
 
 def sample(t, cycle_number, voltage_v=4.0, current_a=0.6):
@@ -535,6 +831,32 @@ def sample(t, cycle_number, voltage_v=4.0, current_a=0.6):
         current_a=current_a,
         capacity_mah=0.0,
     )
+
+
+class FlagOutputTest(unittest.TestCase):
+    def flagged_result(self):
+        result = ct.CycleResult(
+            cycles=[cycle(1, 900), cycle(2, 950), cycle(3, 1000), cycle(4, 700), cycle(5, 1010)]
+        )
+        result.cycles[3].flags = "charge ended early: current was still 0.450 A"
+        result.status = "complete"
+        return result
+
+    def test_flags_reach_cycles_csv_stats_and_cells_csv(self):
+        params = ct.CycleParams(cycles=5, conditioning_cycles=2)
+        with tempfile.TemporaryDirectory() as tmp:
+            ct.write_outputs(self.flagged_result(), params, Path(tmp), 1200, echo=False)
+            ct.write_cells_summary([self.flagged_result()], ["cell1"], params, 1200, Path(tmp))
+            with (Path(tmp) / "cycles.csv").open() as fh:
+                rows = list(csv.DictReader(fh))
+            stats = (Path(tmp) / "stats.txt").read_text()
+            with (Path(tmp) / "cells.csv").open() as fh:
+                cell = next(csv.DictReader(fh))
+
+        self.assertEqual([row["flags"] != "" for row in rows], [False, False, False, True, False])
+        warning = next(line for line in stats.splitlines() if line.startswith("WARNING"))
+        self.assertIn("cycle 4", warning)
+        self.assertEqual(cell["flagged_cycles"], "4")
 
 
 class PlotTest(unittest.TestCase):
@@ -640,14 +962,32 @@ class BatchTest(unittest.TestCase):
             [
                 ct.CMD_START_CV_CHARGE,
                 ct.CMD_STOP,
+                ct.CMD_CONNECT,
                 ct.CMD_START_CV_CHARGE,
                 ct.CMD_STOP,
+                ct.CMD_CONNECT,
                 ct.CMD_START_CV_CHARGE,
                 ct.CMD_STOP,
                 ct.CMD_START_CV_CHARGE,
                 ct.CMD_START_CC_DISCHARGE,
             ],
         )
+
+    def test_batch_waits_for_the_next_cell_after_a_swap(self):
+        clock = FakeClock()
+        device = SwapDevice([CHARGE_OK, DISCHARGE_OK, CHARGE_OK, DISCHARGE_OK], clock, 60)
+
+        results = ct.run_batch(
+            device,
+            ct.CycleParams(cycles=1, rest_s=0),
+            ["cell1", "cell2"],
+            log=quiet,
+            gate=lambda index, label: device.swap(),
+            clock=clock,
+            sleep=clock.sleep,
+        )
+
+        self.assertEqual([result.status for result in results], ["complete", "complete"])
 
     def test_discharge_timeout_stops_device_and_fails_only_that_cell(self):
         never_ends = [[discharge_report("active", 50)]]
@@ -663,6 +1003,25 @@ class BatchTest(unittest.TestCase):
             commands(device)[:3],
             [ct.CMD_START_CV_CHARGE, ct.CMD_START_CC_DISCHARGE, ct.CMD_STOP],
         )
+
+
+class SwapDevice(ScriptedDevice):
+    """Reads no battery for ``absent_s`` after each swap, then the new cell."""
+
+    def __init__(self, reactions, clock, absent_s):
+        super().__init__(reactions, initial=[discharge_report("idle", 0, current_ma=0)])
+        self.clock = clock
+        self.absent_s = absent_s
+        self.absent_until = -1.0
+
+    def swap(self):
+        self.absent_until = self.clock() + self.absent_s
+
+    def read_reports(self):
+        reports = super().read_reports()
+        if self.clock() < self.absent_until:
+            return [dataclasses.replace(report, voltage_mv=0) for report in reports]
+        return reports
 
 
 class FailingSimDevice(ct.SimDevice):
@@ -739,8 +1098,160 @@ class SessionAbortTest(unittest.TestCase):
         self.assertEqual(code, 130)
         self.assertEqual(cells[0]["status"], "aborted: interrupted")
 
+    def test_cells_csv_is_written_after_each_cell(self):
+        params = ct.CycleParams(cycles=1, rest_s=0.0)
+        seen = []
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+
+            def gate(index, label):
+                with (out / "cells.csv").open() as fh:
+                    seen.extend(row["cell"] for row in csv.DictReader(fh))
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                ct.run_session(
+                    ct.SimDevice(params, phase_seconds=0.02),
+                    params,
+                    ["cell1", "cell2"],
+                    out,
+                    console=ct.Console(log_path=out / "run.log"),
+                    gate=gate,
+                )
+
+        self.assertEqual(seen, ["cell1"])
+
+    def test_termination_signal_writes_partial_results_and_stops_device(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code, device, cells = self.run_aborting_session(
+                ct.Terminated(signal.SIGTERM), tmp
+            )
+
+        self.assertEqual(code, 128 + signal.SIGTERM)
+        self.assertEqual(cells[0]["status"], "aborted: terminated by SIGTERM")
+        self.assertEqual(device.sent[-2:], [ct.stop_frame(), ct.disconnect_frame()])
+
+
+@unittest.skipUnless(hasattr(signal, "SIGHUP"), "needs POSIX signals")
+class SignalTest(unittest.TestCase):
+    def run_and_signal(self, signum):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "cycle_test.py",
+                    "--simulate",
+                    "--cycles", "1",
+                    "--rest", "0",
+                    "--sim-phase-seconds", "30",
+                    "--out", tmp,
+                    "--yes",
+                ],
+                cwd=Path(__file__).resolve().parent,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            samples = Path(tmp) / "samples.csv"
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                if samples.exists() and len(samples.read_text().splitlines()) > 2:
+                    break
+                time.sleep(0.05)
+            proc.send_signal(signum)
+            proc.wait(timeout=20)
+            stats_path = Path(tmp) / "stats.txt"
+            stats = stats_path.read_text() if stats_path.exists() else ""
+        return proc.returncode, stats
+
+    def test_sigterm_aborts_cleanly(self):
+        code, stats = self.run_and_signal(signal.SIGTERM)
+
+        self.assertEqual(code, 128 + signal.SIGTERM)
+        self.assertIn("Status: aborted: terminated by SIGTERM", stats)
+
+    def test_sighup_aborts_cleanly(self):
+        code, stats = self.run_and_signal(signal.SIGHUP)
+
+        self.assertEqual(code, 128 + signal.SIGHUP)
+        self.assertIn("Status: aborted: terminated by SIGHUP", stats)
+
+    def test_a_second_termination_signal_cannot_interrupt_the_cleanup(self):
+        # A shutdown sends SIGTERM to every process; tmux exiting then sends
+        # SIGHUP. The second signal must not cut the Stop and the writes short.
+        saved = {signum: signal.getsignal(signum) for signum in ct.TERMINATION_SIGNALS}
+        for signum, handler in saved.items():
+            self.addCleanup(signal.signal, signum, handler)
+        ct.install_termination_handlers()
+
+        with self.assertRaises(ct.Terminated):
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(5)  # the handler raises here at the latest
+
+        for signum in ct.TERMINATION_SIGNALS:
+            self.assertIs(signal.getsignal(signum), signal.SIG_IGN, signal.Signals(signum).name)
+
+
+class ConsoleTest(unittest.TestCase):
+    def test_log_reaches_run_log_when_the_terminal_is_gone(self):
+        class ClosedTerminal(io.StringIO):
+            def write(self, _text):
+                raise OSError(5, "Input/output error")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            console = ct.Console(log_path=Path(tmp) / "run.log")
+            with contextlib.redirect_stdout(ClosedTerminal()):
+                console.log("Aborted (terminated by SIGHUP); device stopped.")
+            run_log = (Path(tmp) / "run.log").read_text()
+
+        self.assertIn("terminated by SIGHUP", run_log)
+
 
 class MainTest(unittest.TestCase):
+    def sim_argv(self, out, *extra):
+        return [
+            "--simulate",
+            "--cycles", "1",
+            "--rest", "0",
+            "--sim-phase-seconds", "0.02",
+            "--out", out,
+            *extra,
+        ]
+
+    def run_main(self, argv):
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+            code = ct.main(argv)
+        return code, stderr.getvalue()
+
+    def test_existing_results_are_not_overwritten(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "samples.csv").write_text("keep me\n")
+
+            code, stderr = self.run_main(self.sim_argv(tmp))
+            kept = (Path(tmp) / "samples.csv").read_text()
+
+        self.assertEqual(code, 2)
+        self.assertEqual(kept, "keep me\n")
+        self.assertIn("--overwrite", stderr)
+
+    def test_batch_refuses_existing_cell_results(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "cell2").mkdir()
+            (Path(tmp) / "cell2" / "samples.csv").write_text("keep me\n")
+
+            code, _stderr = self.run_main(self.sim_argv(tmp, "--cells", "2"))
+
+        self.assertEqual(code, 2)
+
+    def test_overwrite_flag_reuses_the_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "samples.csv").write_text("old\n")
+
+            code, _stderr = self.run_main(self.sim_argv(tmp, "--overwrite"))
+            header = (Path(tmp) / "samples.csv").read_text().splitlines()[0]
+
+        self.assertEqual(code, 0)
+        self.assertTrue(header.startswith("timestamp_s"))
+
     def test_simulated_cli_run_records_command_and_settings_in_run_log(self):
         with tempfile.TemporaryDirectory() as tmp:
             argv = [
@@ -762,6 +1273,22 @@ class MainTest(unittest.TestCase):
         self.assertIn("Status: complete", stats)
 
 
+class StartupChecksTest(unittest.TestCase):
+    def test_batch_without_terminal_is_refused_before_opening_the_port(self):
+        stderr = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            ct.sys, "stdin", io.StringIO("")
+        ), mock.patch.object(
+            ct, "SerialDevice", side_effect=AssertionError("port opened")
+        ), contextlib.redirect_stderr(stderr):
+            code = ct.main(
+                ["--cells", "2", "--port", "/dev/no-such-port", "--yes", "--out", tmp]
+            )
+
+        self.assertEqual(code, 2)
+        self.assertIn("interactive terminal", stderr.getvalue())
+
+
 class SimulatedRunTest(unittest.TestCase):
     def test_simulated_run_produces_cycles_and_samples(self):
         params = ct.CycleParams(cycles=2, rest_s=0.0)
@@ -774,6 +1301,14 @@ class SimulatedRunTest(unittest.TestCase):
         self.assertTrue(all(s.voltage_v > 0 for s in result.samples))
         self.assertTrue(all(c.charge_capacity_mah > 0 for c in result.cycles))
         self.assertTrue(all(c.discharge_capacity_mah > 0 for c in result.cycles))
+
+    def test_simulated_phases_end_at_their_cutoffs(self):
+        params = ct.CycleParams(cycles=1, rest_s=0.0, discharge_cutoff_voltage_mv=2750)
+        device = ct.SimDevice(params, phase_seconds=0.5)
+
+        result = ct.run_cycle_test(device, params, log=quiet)
+
+        self.assertEqual(result.cycles[0].flags, "")
 
 
 if __name__ == "__main__":

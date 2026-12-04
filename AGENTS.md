@@ -12,7 +12,7 @@ Git repo. History: upstream import of ebc-battery-tester (`7b65bf4`), cycle test
 
 ## Status
 
-- Tooling is ready and tested: unit/integration tests, `--simulate`, and short hardware runs on cell1 with the EBC-A20 (2 cycles with 2-min discharges, an interrupted run, and a run after the last fixes).
+- Tooling is ready and tested: unit/integration tests, `--simulate`, and short hardware runs on cell1 with the EBC-A20: 2 cycles with 2-min discharges, an interrupted run, Connect/Start timing experiments, a 2-cell batch driven through a terminal (swap prompt, stray Enter, same cell as "cell2"), a run stopped by SIGTERM + SIGHUP (tester left idle), and the battery wait's Connect retry against a silent tester.
 - **The real 4-cell batch has not run yet.** A first attempt started 2026-12-04 10:48 on the Mac and was stopped at 11:25, during cell1's first charge, to fix the tooling and move the test to another computer. Its data was discarded; observations are in `REPORT_NOTES.md`.
 - cell1 has been partly charged and discharged by the hardware checks (a few tens of mAh). That does not matter: cycles 1–2 are conditioning and are left out of the statistics.
 - Next step: run the batch on the other computer (see "Next steps").
@@ -22,10 +22,15 @@ Git repo. History: upstream import of ebc-battery-tester (`7b65bf4`), cycle test
 - **Charge cutoff:** the EBC-A20 cannot end a charge below 0.10 A. A 60 mA request was echoed and applied as 100 mA. The default is now 0.1 A. The script reads the setpoints the device echoes and logs `Device setpoints: …` once per phase, plus `WARNING: device applied … (requested …)` on any mismatch.
 - **Conditioning:** `--conditioning-cycles N` leaves cycles 1..N out of `stats.txt`, `cells.csv` and the web UI.
 - **No data loss:** every report is streamed to `samples.csv` and flushed. `cycles.csv`, `stats.txt` and the plots are rewritten after every cycle. `run.log` records the command line, settings, device setpoints, warnings, phase results and errors.
-- **Clean abort:** on Ctrl-C, a serial error or a USB unplug the script sends Stop + Disconnect, writes partial results, marks the cell `aborted: <reason>` and writes `cells.csv`. Exit code 130 (Ctrl-C) or 1.
-- **Timeouts and failed cells:** `--charge-timeout` (default 6 h) and `--discharge-timeout` (default twice the time the rated capacity needs, else 12 h); `--phase-timeout` sets both. A cell is marked `failed: <reason>` when a phase times out, no battery is detected, or the device ignores Start three times (Stop is sent between attempts). The batch then continues at the next swap prompt.
+- **Clean abort:** on Ctrl-C, SIGTERM (shutdown, `kill`), SIGHUP (terminal closed, tmux killed), a serial error or a USB unplug the script sends Stop + Disconnect, writes partial results, marks the cell `aborted: <reason>` and writes `cells.csv`. Exit code 130 (Ctrl-C), 143 (SIGTERM), 129 (SIGHUP) or 1. After the first SIGTERM or SIGHUP both are ignored: a shutdown sends SIGTERM and, as tmux exits, SIGHUP right after, and the second must not cut the cleanup short. When both arrive at once, SIGHUP is handled first (exit 129) and Python prints a harmless `Signal 15 ignored due to race condition` on stderr. Checked on the tester.
+- **Timeouts and failed cells:** `--charge-timeout` (default 6 h) and `--discharge-timeout` (default twice the time the rated capacity needs, else 12 h); `--phase-timeout` sets both. A cell is marked `failed: <reason>` when a phase times out, the tester sends no report for 120 s, no battery is detected (single-cell runs only), or the device ignores Start three times (Stop and Connect are sent between attempts). The batch then continues at the next swap prompt.
+- **Swap safety:** the swap prompt ignores anything typed before it. An Enter pressed during a run (for example to check the tmux pane) used to answer the next prompt at once, so the next label was tested on the same cell. After a swap the batch waits for the new cell, with a reminder every minute, instead of failing it after 15 s. A batch refuses to start without an interactive terminal.
+- **Reconnect:** Connect is sent before every battery wait and Start retry, and a battery wait resends it every 5 s while the tester sends nothing. Connect is harmless when connected and brings back a tester that was reset (power blip) or lost the link, which streams nothing until Connect. A wait that hears nothing says `No reports from the tester` (check its power supply and USB cable) instead of `No battery detected`.
+- **Early-end check:** the tester also ends a phase when a contact opens (current below the charge cutoff, or voltage below the discharge cutoff). A phase whose last active reports were far from its cutoff (charge current above 1.5× the applied cutoff, discharge voltage more than 0.15 V above the cutoff, unless a discharge time limit ended it) is logged as `WARNING: cycle N <phase> may have ended early …` and flagged in `cycles.csv` (`flags`), `stats.txt` (a `WARNING:` line) and `cells.csv` (`flagged_cycles`), and marked ⚠ in the web UI. Flagged cycles still count in the mean; decide per case and say so in the report.
+- **Results are never overwritten by accident:** a run refuses an `--out` directory that already holds `samples.csv` for one of its cells unless `--overwrite` is given.
+- **Statistics wording:** "capacity change" (first to last reported cycle, negative = loss) replaces "fade". Std and change are left blank when only one cycle is reported. `cells.csv` is rewritten after each cell, not only at the end.
 - **Stale reports:** input buffered during a cell swap is dropped before battery detection. A "finished" report left over from the previous run no longer ends a new phase. Capacity is counted from the phase's lowest reading, because the counter resets at Start.
-- **Phase end:** the device sends the "finished" report only once. A phase now also ends after two consecutive idle reports that follow active ones.
+- **Phase end:** the device sends the "finished" report only once. A phase now also ends after two consecutive idle reports that follow active ones, and a "finished" report that arrives before any active one (the phase ended at once) is accepted when idle reports follow.
 - **Framing:** frames are cut at the fixed 19-byte length. Before, a frame whose checksum byte was 0xF8 was truncated and dropped (about 1 in 256).
 - **Rest data:** rest periods are recorded in `samples.csv` as phase `rest`.
 - **`FRAMES.md`:** parity is 8O1 (not 8E1), the checksum example ends `4e f8`, reports come about every 2 s, setpoint echo scaling is ×10, and the finished report is sent once.
@@ -57,6 +62,8 @@ Git repo. History: upstream import of ebc-battery-tester (`7b65bf4`), cycle test
   Each is sent **once**, followed at once by an idle report of the same mode (`0x00`/`0x01`/`0x02`). Idle reports keep the run's capacity.
 - A charge started on an already-full cell still reports active for about 4 s before it finishes.
 - Start works directly after a finished run; no Stop is needed. The capacity counter restarts at 0 on each Start.
+- Repeated Connect while idle is harmless (reports continue). A Start sent back-to-back with Connect is ignored; 0.3 s, 1 s and 2 s later it works. The script waits 1 s after Connect.
+- After Disconnect the tester sends nothing; the next Connect brings the reports back within 0.1 s. Once, right after an aborted run, it answered no Connect for between 30 s and 1.5 min, then recovered on its own; the cause is unknown and it did not happen again in the same sequence. The battery wait's Connect retry covers this.
 - The device occasionally sends a bad checksum (firmware bug). Such frames are still accepted.
 - Firmware report constants on this unit are 2981 and 2094; `FRAMES.md` lists 2988/2087 from the upstream author's unit.
 - Resolution is 10 mA / 10 mV (hobby grade).
@@ -131,15 +138,15 @@ Simulate without hardware:
 
 - `results/run.log`: timestamped command line, settings, device setpoints, warnings, phase results (with end voltage and current) and errors.
 - `results/<cell>/samples.csv`: every report (about every 2 s), streamed as it arrives. Phases are `charge`, `discharge` and `rest`; there is a `state` column.
-- `results/<cell>/cycles.csv`, `stats.txt` (starts with `Status:`), `curves.png`, `capacity_vs_cycle.png`: rewritten after every cycle.
-- `results/cells.csv`: per cell, the status, cycles completed, reported cycles, mean and std discharge mAh, % of rated, charge mAh, efficiencies and fade.
+- `results/<cell>/cycles.csv` (with a `flags` column), `stats.txt` (starts with `Status:`), `curves.png`, `capacity_vs_cycle.png`: rewritten after every cycle.
+- `results/cells.csv`: per cell, the status, cycles completed, reported cycles, mean and std discharge mAh, % of rated, charge mAh, efficiencies, capacity change and flagged cycles. Rewritten after each cell.
 - A single-cell run (no `--cells`/`--labels`) writes the per-cell files directly into `--out`.
 
 ## Failures and re-runs
 
 - A failed or aborted cell keeps its partial data; its `stats.txt` and `cells.csv` row say why.
 - The exit code is 0 only if every cell completed.
-- To re-run some cells, use `--labels cell3,cell4` with a **new** `--out` directory. Files of the same label in an existing directory are overwritten.
+- To re-run some cells, use `--labels cell3,cell4` with a **new** `--out` directory. The script refuses a directory that already holds results for one of its cells; `--overwrite` replaces them.
 
 ## Gotchas / decisions
 
@@ -157,7 +164,7 @@ Simulate without hardware:
 3. Inspect the four cells and note any damage, especially around the soldered contacts. Record the room temperature.
 4. Start the batch in `tmux` with the command above (add `--no-open` if headless). Check that `results/run.log` shows `Device setpoints: charge 0.600 A to 4.200 V, cutoff 0.100 A` and no `WARNING:`.
 5. Swap cells at each prompt, about every 42 h, and inspect each cell while swapping.
-6. After the run, read `results/cells.csv`, each `results/<cell>/stats.txt`, the plots and any `WARNING:` lines in `run.log`.
+6. After the run, read `results/cells.csv`, each `results/<cell>/stats.txt`, the plots and any `WARNING:` lines in `run.log`. Check `flagged_cycles`: a flagged cycle may have been cut short by a contact problem; inspect its curve, then exclude it or re-test the cell, and say which in the report.
 7. Fill in the results table in `REPORT_NOTES.md`. Write the customer report using its outline, including:
    - the soldered-contact provenance note;
    - the 0.10 A charge cutoff;

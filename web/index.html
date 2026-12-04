@@ -83,6 +83,7 @@
   .status-running { color: var(--warn); }
   .status-error { color: var(--err); }
   .status-failed, .status-aborted { color: var(--err); }
+  tr.flagged td { color: var(--err); }
 </style>
 </head>
 <body>
@@ -115,7 +116,7 @@
     </table>
     <h2>Completed cells</h2>
     <table>
-      <thead><tr><th>Cell</th><th>Cyc</th><th>Discharge mAh</th><th>% rated</th><th>Coulombic</th><th>Fade</th></tr></thead>
+      <thead><tr><th>Cell</th><th>Cyc</th><th>Discharge mAh</th><th>% rated</th><th>Coulombic</th><th>Change</th></tr></thead>
       <tbody id="cells"></tbody>
     </table>
   </section>
@@ -158,8 +159,12 @@ function renderCycles(cycles) {
   }
   for (const cycle of cycles) {
     const tr = document.createElement("tr");
+    if (cycle.flags) {
+      tr.className = "flagged";
+      tr.title = cycle.flags;
+    }
     const values = [
-      String(cycle.cycle),
+      String(cycle.cycle) + (cycle.flags ? " \u26a0" : ""),
       fmt(cycle.charge_capacity_mah, 0),
       fmt(cycle.discharge_capacity_mah, 0),
       fmt(cycle.coulombic_efficiency_pct, 1) + "%",
@@ -197,7 +202,7 @@ function renderCells(cells) {
       cell.mean_discharge_capacity_mah !== undefined ? fmt(cell.mean_discharge_capacity_mah, 0) : "--",
       cell.pct_of_rated !== undefined ? fmt(cell.pct_of_rated, 1) : "--",
       cell.mean_coulombic_efficiency_pct !== undefined ? fmt(cell.mean_coulombic_efficiency_pct, 1) + "%" : "--",
-      cell.capacity_fade_pct !== undefined ? fmt(cell.capacity_fade_pct, 1) + "%" : "--",
+      cell.capacity_change_pct !== undefined ? fmt(cell.capacity_change_pct, 1) + "%" : "--",
     ];
     for (let index = 0; index < values.length; index += 1) {
       const td = document.createElement("td");

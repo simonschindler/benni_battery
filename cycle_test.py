@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import csv
 import shlex
+import signal
 import statistics
 import sys
 import time
@@ -64,10 +65,61 @@ STOP_SETTLE_S = 2.0
 # Consecutive idle reports after "active" that end a phase whose single
 # "finished" frame was lost.
 IDLE_END_REPORTS = 2
+# The EBC-A20 ignores a Start sent right after Connect; 0.3 s later works.
+CONNECT_SETTLE_S = 1.0
+# How often a patient battery wait (batch, after a swap) repeats its reminder.
+BATTERY_REMINDER_S = 60.0
+# A battery wait resends Connect after this long without any report: a tester
+# that was reset or lost the link streams nothing until it gets one.
+CONNECT_RETRY_S = 5.0
+# Reports arrive every 2 s; this much silence means the tester stopped talking.
+NO_REPORTS_TIMEOUT_S = 120.0
+# Early-end check. The tester also ends a phase when a contact opens: the
+# current reads below the charge cutoff, or the voltage below the discharge
+# cutoff. Such a phase was still far from its cutoff in the last active
+# reports. Several reports are checked so one glitch report cannot hide it.
+END_CHECK_SAMPLES = 3
+EARLY_END_CURRENT_FACTOR = 1.5
+EARLY_END_VOLTAGE_MARGIN_MV = 150
+TIME_LIMIT_SLACK_S = 10.0
+# The EBC-A20 raises a lower charge cutoff request to this.
+DEVICE_MIN_CHARGE_CUTOFF_MA = 100
 
 
 class CellFailed(RuntimeError):
     """The current cell cannot continue; a batch moves on to the next cell."""
+
+
+class Terminated(BaseException):
+    """Raised by the SIGTERM/SIGHUP handler so the run stops the device first.
+
+    A BaseException, like KeyboardInterrupt, so ``except Exception`` blocks
+    cannot swallow it.
+    """
+
+    def __init__(self, signum: int):
+        self.signum = int(signum)
+        super().__init__(f"terminated by {signal.Signals(self.signum).name}")
+
+
+# Closing the terminal (SIGHUP), killing tmux or a shutdown (SIGTERM) would
+# otherwise end the process without stopping the tester.
+TERMINATION_SIGNALS = tuple(
+    getattr(signal, name) for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name)
+)
+
+
+def _terminate(signum, _frame) -> None:
+    # One clean stop: a shutdown sends SIGTERM and, as tmux exits, SIGHUP
+    # right after it. A second signal must not interrupt the cleanup.
+    for other in TERMINATION_SIGNALS:
+        signal.signal(other, signal.SIG_IGN)
+    raise Terminated(signum)
+
+
+def install_termination_handlers() -> None:
+    for signum in TERMINATION_SIGNALS:
+        signal.signal(signum, _terminate)
 
 
 def encode_base240(value: int) -> tuple[int, int]:
@@ -424,6 +476,8 @@ class CycleSummary:
     discharge_duration_s: float
     discharge_capacity_mah: float
     discharge_energy_wh: float
+    # Why the cycle is suspect (e.g. a phase ended early); empty if normal.
+    flags: str = ""
 
     @property
     def coulombic_efficiency_pct(self) -> float:
@@ -466,6 +520,33 @@ def _summarize_phase(samples: list[Sample]) -> tuple[float, float, float]:
     return duration, capacity, _energy_wh(samples)
 
 
+def phase_end_problem(phase: str, samples: list[Sample], params: CycleParams) -> str:
+    """Say why a phase looks cut short, or return "" if it ended at its cutoff."""
+    active = [s for s in samples if s.state == "active"][-END_CHECK_SAMPLES:]
+    if not active:
+        return "it ended before any active report"
+    if phase == "charge":
+        cutoff_ma = max(params.charge_cutoff_current_ma, DEVICE_MIN_CHARGE_CUTOFF_MA)
+        highest_ma = max(s.current_a for s in active) * 1000.0
+        if highest_ma > EARLY_END_CURRENT_FACTOR * cutoff_ma:
+            return (
+                f"current was still {highest_ma / 1000.0:.3f} A just before the end "
+                f"(cutoff {cutoff_ma / 1000.0:.3f} A)"
+            )
+        return ""
+    limit_s = params.discharge_cutoff_min * 60.0
+    if limit_s and samples[-1].t - samples[0].t >= limit_s - TIME_LIMIT_SLACK_S:
+        return ""  # ended by its time limit
+    cutoff_mv = params.discharge_cutoff_voltage_mv
+    highest_mv = max(s.voltage_v for s in active) * 1000.0
+    if highest_mv > cutoff_mv + EARLY_END_VOLTAGE_MARGIN_MV:
+        return (
+            f"voltage was still {highest_mv / 1000.0:.3f} V just before the end "
+            f"(cutoff {cutoff_mv / 1000.0:.3f} V)"
+        )
+    return ""
+
+
 def summarize_cycle(
     cycle: int, charge: list[Sample], discharge: list[Sample]
 ) -> CycleSummary:
@@ -505,12 +586,13 @@ def compute_stats(cycles: list[CycleSummary]) -> dict[str, float]:
     mean_discharge_energy, _ = _mean_std(discharge_energies)
     mean_coulombic, _ = _mean_std(coulombic)
     mean_energy_eff, _ = _mean_std(energy_eff)
+    # Change from the first to the last cycle; negative means capacity dropped.
     if discharge_caps and discharge_caps[0] > 0:
-        fade = (
+        change = (
             (discharge_caps[-1] - discharge_caps[0]) / discharge_caps[0] * 100.0
         )
     else:
-        fade = 0.0
+        change = 0.0
     return {
         "cycles": float(len(cycles)),
         "mean_charge_capacity_mah": mean_charge_cap,
@@ -521,7 +603,7 @@ def compute_stats(cycles: list[CycleSummary]) -> dict[str, float]:
         "mean_discharge_energy_wh": mean_discharge_energy,
         "mean_coulombic_efficiency_pct": mean_coulombic,
         "mean_energy_efficiency_pct": mean_energy_eff,
-        "capacity_fade_pct": fade,
+        "capacity_change_pct": change,
         "first_discharge_capacity_mah": discharge_caps[0] if discharge_caps else 0.0,
         "last_discharge_capacity_mah": discharge_caps[-1] if discharge_caps else 0.0,
     }
@@ -573,9 +655,17 @@ class Console:
         self._width = 0
         self._log_path = log_path
 
+    @staticmethod
+    def _print(text: str, **kwargs) -> None:
+        # After SIGHUP the terminal is gone; run.log and the cleanup matter more.
+        try:
+            print(text, **kwargs)
+        except (OSError, ValueError):
+            pass
+
     def log(self, message: str) -> None:
         self._clear()
-        print(message)
+        self._print(message)
         if self._log_path is not None:
             # Open per message so every line is on disk even if the run dies.
             self._log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -600,12 +690,46 @@ class Console:
         self._last_status = now
         line = format_status_line(cycle, total_cycles, phase, elapsed_s, sample)
         self._width = max(self._width, len(line))
-        print("\r" + line.ljust(self._width), end="", flush=True)
+        self._print("\r" + line.ljust(self._width), end="", flush=True)
 
     def _clear(self) -> None:
         if self.is_tty and self._width:
-            print("\r" + " " * self._width + "\r", end="", flush=True)
+            self._print("\r" + " " * self._width + "\r", end="", flush=True)
             self._width = 0
+
+
+def discard_typed_input(stream) -> None:
+    """Drop keystrokes typed before a prompt.
+
+    An Enter pressed during a days-long run (for example to check that the
+    tmux pane is alive) waits in the terminal's input queue. It would answer
+    the next swap prompt at once, and the next label would be tested on the
+    cell that is still connected.
+    """
+    try:
+        import termios
+    except ImportError:  # Windows
+        try:
+            import msvcrt
+        except ImportError:
+            return
+        while msvcrt.kbhit():
+            msvcrt.getwch()
+        return
+    try:
+        termios.tcflush(stream.fileno(), termios.TCIFLUSH)
+    except (termios.error, OSError, ValueError):
+        pass
+
+
+def wait_for_enter(stream=None) -> None:
+    """Block until Enter is pressed; anything typed before the prompt is ignored."""
+    stream = sys.stdin if stream is None else stream
+    if not stream.isatty():
+        raise RuntimeError("Cell swap requires an interactive terminal")
+    discard_typed_input(stream)
+    if not stream.readline():
+        raise RuntimeError("Cell swap requires an interactive terminal")
 
 
 def wait_for_battery(
@@ -614,20 +738,62 @@ def wait_for_battery(
     log=print,
     clock=time.monotonic,
     sleep=time.sleep,
+    patient: bool = False,
 ) -> int:
+    """Wait for a cell on the tester and return its voltage in mV.
+
+    Sends Connect first, and again while the tester sends nothing: harmless
+    when connected, and it brings back a tester that was reset (for example
+    by a power blip) or lost the link, which streams nothing until then.
+    Gives up after ``params.connect_timeout_s`` unless ``patient``; a batch
+    waits patiently, with a reminder every minute.
+    """
     # Drop reports buffered while nobody was reading (e.g. during a cell
     # swap) so the detected voltage belongs to the cell now connected.
     device.reset_input()
-    deadline = clock() + params.connect_timeout_s
+    device.send(connect_frame())
+    started_at = connected_at = clock()
+    deadline = started_at + params.connect_timeout_s
+    next_reminder = started_at + BATTERY_REMINDER_S
+    heard_at = None
     last_voltage = 0
-    while clock() < deadline:
+
+    def silent(now: float) -> bool:
+        return heard_at is None or now - heard_at >= CONNECT_RETRY_S
+
+    while patient or clock() < deadline:
         for report in device.read_reports():
+            heard_at = clock()
             if report.voltage_mv > 0:
                 last_voltage = report.voltage_mv
             if report.voltage_mv >= params.min_start_voltage_mv:
                 log(f"Battery detected at {report.voltage_mv / 1000.0:.3f} V")
+                settle = connected_at + CONNECT_SETTLE_S - clock()
+                if settle > 0:
+                    sleep(settle)
                 return report.voltage_mv
+        now = clock()
+        if silent(now) and now - connected_at >= CONNECT_RETRY_S:
+            device.send(connect_frame())
+            connected_at = now
+        if patient and now >= next_reminder:
+            if silent(now):
+                log(
+                    "No reports from the tester. Check its power supply and USB "
+                    "cable; waiting."
+                )
+            else:
+                log(
+                    f"No battery detected (last voltage {last_voltage / 1000.0:.3f} V). "
+                    "Connect the cell; waiting."
+                )
+            next_reminder += BATTERY_REMINDER_S
         sleep(0.05)
+    if silent(clock()):
+        raise CellFailed(
+            f"No reports from the tester within {params.connect_timeout_s:.0f} s. "
+            "Check its power supply and USB cable."
+        )
     raise CellFailed(
         "No battery detected "
         f"(last voltage {last_voltage} mV, threshold {params.min_start_voltage_mv} mV). "
@@ -650,21 +816,64 @@ def _run_phase(
     sleep=time.sleep,
     on_sample=None,
 ) -> list[Sample]:
+    """Start one charge or discharge and record it until the device ends it.
+
+    The EBC-A20 sends a single "finished" report and then idle reports. A
+    "finished" report before any "active" one may be stale; it is kept aside
+    and only ends the phase if idle reports follow (the phase ended at once).
+    Two idle reports after "active" end a phase whose "finished" was lost.
+    """
     samples: list[Sample] = []
     attempts = 0
     seen_active = False
+    pending_finish: tuple[Report, Sample] | None = None
     idle_reports = 0
     checked_setpoints = False
     deadline = clock() + timeout_s
-    started_at = last_sync = clock()
+    started_at = last_sync = last_report_at = clock()
     sync_minutes = 0
 
     def start() -> None:
-        nonlocal attempts, started_at, last_sync, sync_minutes
+        nonlocal attempts, started_at, last_sync, sync_minutes, pending_finish, idle_reports
         attempts += 1
         device.send(start_frame)
         started_at = last_sync = clock()
         sync_minutes = 0
+        pending_finish = None
+        idle_reports = 0
+
+    def make_sample(report: Report, now: float) -> Sample:
+        return Sample(
+            t=now - test_start,
+            cycle=cycle,
+            phase=phase,
+            state=report.state,
+            voltage_v=report.voltage_mv / 1000.0,
+            current_a=report.current_ma / 1000.0,
+            capacity_mah=float(report.capacity_mah),
+        )
+
+    def accept(report: Report, sample: Sample) -> None:
+        nonlocal checked_setpoints
+        if not checked_setpoints:
+            checked_setpoints = True
+            log(f"Device setpoints: {describe_setpoints(report)}")
+            for warning in setpoint_warnings(report, params):
+                log(f"WARNING: {warning}")
+        samples.append(sample)
+        if on_sample is not None:
+            on_sample(cycle, params.cycles, phase, sample.t - samples[0].t, sample)
+
+    def finish(note: str = "") -> list[Sample]:
+        if note:
+            log(f"Cycle {cycle} {phase}: {note}")
+        duration, capacity, _energy = _summarize_phase(samples)
+        end = next((s for s in reversed(samples) if s.state != "idle"), samples[-1])
+        log(
+            f"Cycle {cycle} {phase} finished: {capacity:.0f} mAh in "
+            f"{duration:.0f} s (end {end.voltage_v:.3f} V, {end.current_a:.3f} A)"
+        )
+        return samples
 
     start()
     while True:
@@ -673,54 +882,39 @@ def _run_phase(
             raise CellFailed(
                 f"cycle {cycle} {phase} exceeded the {timeout_s:.0f} s timeout"
             )
+        if now - last_report_at > NO_REPORTS_TIMEOUT_S:
+            raise CellFailed(
+                f"no reports from the tester for {NO_REPORTS_TIMEOUT_S:.0f} s in "
+                f"cycle {cycle} {phase}; check its power supply and USB cable"
+            )
         for report in device.read_reports():
+            last_report_at = now
             if report.kind != kind:
                 continue
-            if report.state == "idle":
-                # The device sends one "finished" frame and then idle reports.
-                # Idle twice in a row after "active" means the phase ended even
-                # if that single frame was lost.
-                if not seen_active:
-                    continue
+            if report.state == "active":
+                seen_active = True
+                idle_reports = 0
+                pending_finish = None  # a "finished" before this one was stale
+                accept(report, make_sample(report, now))
+            elif report.state == "finished":
+                idle_reports = 0
+                sample = make_sample(report, now)
+                if seen_active or now - started_at >= FINISH_GRACE_S:
+                    accept(report, sample)
+                    return finish()
+                pending_finish = (report, sample)
+            elif report.state == "idle":
+                if not seen_active and pending_finish is None:
+                    continue  # idle from before the Start took effect
                 idle_reports += 1
                 if idle_reports < IDLE_END_REPORTS:
                     continue
-            elif report.state in ("active", "finished"):
-                idle_reports = 0
-                if report.state == "active":
-                    seen_active = True
-                elif not seen_active and now - started_at < FINISH_GRACE_S:
-                    continue
-            else:
-                continue
-            if not checked_setpoints:
-                checked_setpoints = True
-                log(f"Device setpoints: {describe_setpoints(report)}")
-                for warning in setpoint_warnings(report, params):
-                    log(f"WARNING: {warning}")
-            sample = Sample(
-                t=now - test_start,
-                cycle=cycle,
-                phase=phase,
-                state=report.state,
-                voltage_v=report.voltage_mv / 1000.0,
-                current_a=report.current_ma / 1000.0,
-                capacity_mah=float(report.capacity_mah),
-            )
-            samples.append(sample)
-            if on_sample is not None:
-                on_sample(cycle, params.cycles, phase, sample.t - samples[0].t, sample)
-            if report.cmd == finished_cmd or report.state == "idle":
-                if report.state == "idle":
-                    log(f"Cycle {cycle} {phase}: device idle without a finished report")
-                duration, capacity, _energy = _summarize_phase(samples)
-                end = samples[-2] if report.state == "idle" and len(samples) > 1 else sample
-                log(
-                    f"Cycle {cycle} {phase} finished: {capacity:.0f} mAh in "
-                    f"{duration:.0f} s (end {end.voltage_v:.3f} V, "
-                    f"{end.current_a:.3f} A)"
-                )
-                return samples
+                if seen_active:
+                    accept(report, make_sample(report, now))
+                    return finish("device idle without a finished report")
+                accept(*pending_finish)
+                accept(report, make_sample(report, now))
+                return finish("finished at once, before any active report")
         if not samples and now - started_at >= START_TIMEOUT_S:
             if attempts >= START_ATTEMPTS:
                 raise CellFailed(
@@ -732,6 +926,9 @@ def _run_phase(
             )
             device.send(stop_frame())
             sleep(STOP_SETTLE_S)
+            # Connect brings back a tester that was reset; harmless otherwise.
+            device.send(connect_frame())
+            sleep(CONNECT_SETTLE_S)
             start()
             continue
         if now - last_sync >= 60.0:
@@ -780,6 +977,19 @@ def _rest(
         sleep(0.05)
 
 
+def _check_phase_end(
+    phase: str, samples: list[Sample], params: CycleParams, cycle: int, log
+) -> str:
+    problem = phase_end_problem(phase, samples, params)
+    if not problem:
+        return ""
+    log(
+        f"WARNING: cycle {cycle} {phase} may have ended early: {problem}. "
+        "Check the cell's contacts; treat this cycle's capacity as suspect."
+    )
+    return f"{phase} ended early: {problem}"
+
+
 def run_cycle_test(
     device,
     params: CycleParams,
@@ -791,6 +1001,7 @@ def run_cycle_test(
     on_phase=None,
     on_sample=None,
     result: CycleResult | None = None,
+    patient_battery_wait: bool = False,
 ) -> CycleResult:
     """Run all cycles on one cell, filling ``result`` as it goes.
 
@@ -800,7 +1011,9 @@ def run_cycle_test(
     if result is None:
         result = CycleResult()
     if require_battery:
-        wait_for_battery(device, params, log=log, clock=clock, sleep=sleep)
+        wait_for_battery(
+            device, params, log=log, clock=clock, sleep=sleep, patient=patient_battery_wait
+        )
     test_start = clock()
     timing = {"log": log, "clock": clock, "sleep": sleep, "on_sample": on_sample}
     for cycle in range(1, params.cycles + 1):
@@ -824,6 +1037,7 @@ def run_cycle_test(
             params.charge_timeout_s,
             **timing,
         )
+        flags = [_check_phase_end("charge", charge, params, cycle, log)]
         result.samples.extend(charge)
         if on_phase is not None:
             on_phase(cycle, "rest")
@@ -847,11 +1061,13 @@ def run_cycle_test(
             params.discharge_timeout_s,
             **timing,
         )
+        flags.append(_check_phase_end("discharge", discharge, params, cycle, log))
         result.samples.extend(discharge)
         if on_phase is not None:
             on_phase(cycle, "rest")
         result.samples.extend(_rest(device, params, cycle, test_start, **timing))
         summary = summarize_cycle(cycle, charge, discharge)
+        summary.flags = "; ".join(flag for flag in flags if flag)
         result.cycles.append(summary)
         log(
             f"Cycle {cycle}: charge {summary.charge_capacity_mah:.0f} mAh, "
@@ -908,6 +1124,8 @@ def run_batch(
                 on_phase=on_phase,
                 on_sample=on_sample,
                 result=result,
+                # Someone is at the tester to connect the cell: wait for it.
+                patient_battery_wait=gate is not None,
             )
         except CellFailed as error:
             device.send(stop_frame())
@@ -975,6 +1193,14 @@ class SerialDevice:
         self._closed = True
 
 
+def _sim_curve(frac: float, points: list[tuple[float, float]]) -> int:
+    """Piecewise-linear value at ``frac`` through ``(frac, value)`` points."""
+    for (x0, y0), (x1, y1) in zip(points, points[1:]):
+        if frac <= x1:
+            return int(y0 + (y1 - y0) * (frac - x0) / (x1 - x0))
+    return int(points[-1][1])
+
+
 class SimDevice:
     def __init__(self, params: CycleParams, phase_seconds: float = 4.0):
         self.params = params
@@ -1016,16 +1242,36 @@ class SimDevice:
         nominal_mah = 1200.0
         set_current, set_voltage, set_limit = self.setpoints
         if self.mode == "charge":
-            voltage = int((3.2 + (4.2 - 3.2) * frac) * 1000)
-            current = int(
-                self.params.charge_current_ma * (1.0 - 0.9 * max(0.0, (frac - 0.7) / 0.3))
+            # CC up to the charge voltage, then CV with the current tapering
+            # to the cutoff, which ends the phase (like the real device).
+            target_mv = set_voltage or self.params.charge_voltage_mv
+            cutoff_ma = set_limit or DEVICE_MIN_CHARGE_CUTOFF_MA
+            voltage = int(3200 + (target_mv - 3200) * min(frac / 0.6, 1.0))
+            current = _sim_curve(
+                frac,
+                [
+                    (0.0, self.params.charge_current_ma),
+                    (0.6, self.params.charge_current_ma),
+                    (0.8, 1.2 * cutoff_ma),
+                    (1.0, cutoff_ma),
+                ],
             )
             capacity = int(nominal_mah * frac)
             cmd = FINISHED_CHARGE if finished else 0x0C
             kind = "charge"
             limits = {"set_cutoff_current_ma": set_limit}
         else:
-            voltage = int((4.2 - (4.2 - 3.0) * frac) * 1000)
+            # A plateau, then the knee down to the cutoff voltage.
+            cutoff_mv = set_voltage or self.params.discharge_cutoff_voltage_mv
+            voltage = _sim_curve(
+                frac,
+                [
+                    (0.0, 4100),
+                    (0.75, cutoff_mv + 400),
+                    (0.85, cutoff_mv + 100),
+                    (1.0, cutoff_mv),
+                ],
+            )
             current = self.params.discharge_current_ma
             capacity = int(nominal_mah * frac)
             cmd = FINISHED_CC_DISCHARGE if finished else 0x0A
@@ -1141,10 +1387,15 @@ def format_stats(
     reported = reported_cycles(result.cycles, params)
     if reported:
         stats = compute_stats(reported)
+        several = len(reported) > 1  # spread and change need two cycles
+
+        def spread(key: str) -> str:
+            return f" +/- {stats[key]:.1f}" if several else ""
+
         lines.append(f"Reported cycles: {cycle_range(reported)}{note}")
         lines.append(
-            f"Mean discharge capacity: {stats['mean_discharge_capacity_mah']:.1f} "
-            f"+/- {stats['std_discharge_capacity_mah']:.1f} mAh (n={len(reported)})"
+            f"Mean discharge capacity: {stats['mean_discharge_capacity_mah']:.1f}"
+            f"{spread('std_discharge_capacity_mah')} mAh (n={len(reported)})"
         )
         if rated_mah:
             lines.append(
@@ -1152,31 +1403,40 @@ def format_stats(
                 f"{stats['mean_discharge_capacity_mah'] / rated_mah * 100.0:.2f} %"
             )
         lines += [
-            f"Mean charge capacity: {stats['mean_charge_capacity_mah']:.1f} "
-            f"+/- {stats['std_charge_capacity_mah']:.1f} mAh",
+            f"Mean charge capacity: {stats['mean_charge_capacity_mah']:.1f}"
+            f"{spread('std_charge_capacity_mah')} mAh",
             f"Mean discharge energy: {stats['mean_discharge_energy_wh']:.3f} Wh",
             f"Mean charge energy: {stats['mean_charge_energy_wh']:.3f} Wh",
             f"Mean coulombic efficiency: {stats['mean_coulombic_efficiency_pct']:.2f} %",
             f"Mean energy efficiency: {stats['mean_energy_efficiency_pct']:.2f} %",
         ]
-        if len(reported) > 1:
+        if several:
             lines.append(
-                f"Capacity fade (cycle {reported[0].cycle} to {reported[-1].cycle}): "
-                f"{stats['capacity_fade_pct']:.2f} %"
+                f"Capacity change (cycle {reported[0].cycle} to {reported[-1].cycle}): "
+                f"{stats['capacity_change_pct']:.2f} %"
             )
     else:
         lines.append(f"Reported cycles: none completed yet{note}")
+    flagged = [c.cycle for c in reported if c.flags]
+    if flagged:
+        which = "cycle" if len(flagged) == 1 else "cycles"
+        lines.append(
+            f"WARNING: {which} {', '.join(map(str, flagged))} may have ended early "
+            "(see flags below and run.log); check before using the mean."
+        )
     lines += [
         "",
         "Per cycle:",
-        "cycle  charge_mAh  discharge_mAh  coulombic_%  energy_eff_%",
+        "cycle  charge_mAh  discharge_mAh  coulombic_%  energy_eff_%  flags",
     ]
     for summary in result.cycles:
         lines.append(
-            f"{summary.cycle:>5}  {summary.charge_capacity_mah:>10.1f}  "
-            f"{summary.discharge_capacity_mah:>13.1f}  "
-            f"{summary.coulombic_efficiency_pct:>11.2f}  "
-            f"{summary.energy_efficiency_pct:>12.2f}"
+            (
+                f"{summary.cycle:>5}  {summary.charge_capacity_mah:>10.1f}  "
+                f"{summary.discharge_capacity_mah:>13.1f}  "
+                f"{summary.coulombic_efficiency_pct:>11.2f}  "
+                f"{summary.energy_efficiency_pct:>12.2f}  {summary.flags}"
+            ).rstrip()
         )
     return lines
 
@@ -1203,6 +1463,7 @@ def write_outputs(
                 "discharge_energy_wh",
                 "coulombic_efficiency_pct",
                 "energy_efficiency_pct",
+                "flags",
             ]
         )
         for cycle in result.cycles:
@@ -1217,6 +1478,7 @@ def write_outputs(
                     f"{cycle.discharge_energy_wh:.4f}",
                     f"{cycle.coulombic_efficiency_pct:.3f}",
                     f"{cycle.energy_efficiency_pct:.3f}",
+                    cycle.flags,
                 ]
             )
     lines = format_stats(result, params, rated_mah)
@@ -1240,7 +1502,8 @@ CELL_FIELDS = [
     "mean_charge_capacity_mah",
     "mean_coulombic_efficiency_pct",
     "mean_energy_efficiency_pct",
-    "capacity_fade_pct",
+    "capacity_change_pct",
+    "flagged_cycles",
 ]
 
 
@@ -1262,18 +1525,19 @@ def write_cells_summary(
             if reported:
                 stats = compute_stats(reported)
                 mean = stats["mean_discharge_capacity_mah"]
+                several = len(reported) > 1  # spread and change need two cycles
                 row += [
                     f"{mean:.1f}",
-                    f"{stats['std_discharge_capacity_mah']:.1f}",
+                    f"{stats['std_discharge_capacity_mah']:.1f}" if several else "",
                     f"{mean / rated_mah * 100:.2f}" if rated_mah else "",
                     f"{stats['mean_charge_capacity_mah']:.1f}",
                     f"{stats['mean_coulombic_efficiency_pct']:.2f}",
                     f"{stats['mean_energy_efficiency_pct']:.2f}",
-                    # Fade needs at least two reported cycles.
-                    f"{stats['capacity_fade_pct']:.2f}" if len(reported) > 1 else "",
+                    f"{stats['capacity_change_pct']:.2f}" if several else "",
                 ]
             else:
-                row += [""] * (len(CELL_FIELDS) - len(row))
+                row += [""] * (len(CELL_FIELDS) - 1 - len(row))
+            row.append(",".join(str(c.cycle) for c in result.cycles if c.flags))
             writer.writerow(row)
 
 
@@ -1422,6 +1686,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--out", type=Path, default=Path("results"), help="Output directory")
     parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Allow an --out directory that already holds results (replaces them)",
+    )
+    parser.add_argument(
         "--cells",
         type=int,
         default=1,
@@ -1569,6 +1838,8 @@ def run_session(
             status = "done" if result.status == "complete" else "failed"
             state.complete_cell(result, status=status)
         finish_cell(index, result)
+        if batch:
+            write_cells_summary(results, labels, params, rated_mah, out_dir)
 
     def swap_gate(index: int, label: str) -> None:
         previous = results[index - 1].status
@@ -1599,6 +1870,8 @@ def run_session(
         )
     except KeyboardInterrupt:
         code, reason = 130, "interrupted"
+    except Terminated as error:
+        code, reason = 128 + error.signum, str(error)
     except (OSError, RuntimeError) as error:  # serial.SerialException is an OSError
         code, reason = 1, str(error) or type(error).__name__
     finally:
@@ -1633,6 +1906,22 @@ def main(argv: list[str] | None = None) -> int:
         labels = labels_from_args(args)
     except ValueError as error:
         print(f"Invalid parameters: {error}", file=sys.stderr)
+        return 2
+    if len(labels) > 1 and not args.simulate and not sys.stdin.isatty():
+        print(
+            "A batch of more than one cell needs an interactive terminal for the "
+            "cell-swap prompts. Run it in a terminal, preferably inside tmux.",
+            file=sys.stderr,
+        )
+        return 2
+    cell_dirs = [args.out / label for label in labels] if len(labels) > 1 else [args.out]
+    existing = [d / "samples.csv" for d in cell_dirs if (d / "samples.csv").exists()]
+    if existing and not args.overwrite:
+        print(
+            f"Results already exist ({existing[0]}). Use a new --out directory, "
+            "or --overwrite to replace them.",
+            file=sys.stderr,
+        )
         return 2
 
     if args.simulate:
@@ -1708,15 +1997,11 @@ def main(argv: list[str] | None = None) -> int:
 
             webbrowser.open(url)
 
-    def wait_for_enter(_index: int, _label: str) -> None:
-        if args.simulate:
-            return
-        if not sys.stdin.isatty():
-            raise RuntimeError("Cell swap requires an interactive terminal")
-        try:
-            input()
-        except EOFError as error:
-            raise RuntimeError("Cell swap requires an interactive terminal") from error
+    def swap_confirmed(_index: int, _label: str) -> None:
+        if not args.simulate:
+            wait_for_enter()
+
+    install_termination_handlers()
 
     return run_session(
         device,
@@ -1726,7 +2011,7 @@ def main(argv: list[str] | None = None) -> int:
         rated_mah=args.rated_mah,
         state=state,
         console=console,
-        gate=wait_for_enter,
+        gate=swap_confirmed,
     )
 
 

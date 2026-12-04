@@ -180,6 +180,11 @@ Key points:
   device back to sending idle reports
 - A new Start works directly after a run finished; no Stop is needed. The
   capacity counter restarts at 0 with each Start
+- Sending Connect again while idle is harmless; the reports continue. A Start
+  sent back-to-back with Connect is ignored, while 0.3 s later it works
+  (tested on firmware 3.0.8)
+- After Disconnect the device sends nothing until the next Connect, which
+  brings the reports back within 0.1 s (tested on firmware 3.0.8)
 
 ## Outbound frames (host → device)
 

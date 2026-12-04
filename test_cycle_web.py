@@ -80,15 +80,30 @@ class ConditioningTest(unittest.TestCase):
         self.assertNotIn("pct_of_rated", snap["cells"][0])
         self.assertEqual(snap["cells"][0]["cycles_completed"], 2)
 
-    def test_cells_table_has_no_fade_from_a_single_reported_cycle(self):
+    def test_cells_table_has_no_spread_or_change_from_a_single_reported_cycle(self):
         snap = self.state_with([900, 950, 1080])
 
-        self.assertNotIn("capacity_fade_pct", snap["cells"][0])
+        self.assertNotIn("capacity_change_pct", snap["cells"][0])
+        self.assertNotIn("std_discharge_capacity_mah", snap["cells"][0])
 
-    def test_cells_table_reports_fade_across_reported_cycles(self):
+    def test_cells_table_reports_change_across_reported_cycles(self):
         snap = self.state_with([900, 950, 1000, 1020])
 
-        self.assertAlmostEqual(snap["cells"][0]["capacity_fade_pct"], 2.0)
+        self.assertAlmostEqual(snap["cells"][0]["capacity_change_pct"], 2.0)
+
+
+class FlagTest(unittest.TestCase):
+    def test_cycle_flags_reach_the_web_state(self):
+        state = cw.LiveState()
+        state.start_batch(["cell1"], ct.CycleParams(cycles=5), rated_mah=1200)
+        state.start_cell(0, "cell1")
+        flagged = summary(900, 1)
+        flagged.flags = "charge ended early: current was still 0.450 A"
+
+        state.set_cycles([flagged])
+
+        cycles = state.snapshot()["current"]["cycle_summaries"]
+        self.assertEqual(cycles[0]["flags"], flagged.flags)
 
 
 class HttpTest(unittest.TestCase):
