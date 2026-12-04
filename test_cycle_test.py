@@ -1444,10 +1444,16 @@ class SimulatedRunTest(unittest.TestCase):
         self.assertTrue(all(c.discharge_capacity_mah > 0 for c in result.cycles))
 
     def test_simulated_phases_end_at_their_cutoffs(self):
+        # One fake clock for simulator and run keeps the sample spacing
+        # fixed. In real time a slow machine (a CI runner) overshoots each
+        # sleep, samples the end of a phase too coarsely and gets flagged.
+        clock = FakeClock()
         params = ct.CycleParams(cycles=1, rest_s=0.0, discharge_cutoff_voltage_mv=2750)
-        device = ct.SimDevice(params, phase_seconds=0.5)
+        device = ct.SimDevice(params, phase_seconds=0.5, clock=clock)
 
-        result = ct.run_cycle_test(device, params, log=quiet)
+        result = ct.run_cycle_test(
+            device, params, log=quiet, clock=clock, sleep=clock.sleep
+        )
 
         self.assertEqual(result.cycles[0].flags, "")
 

@@ -1272,9 +1272,12 @@ def _sim_curve(frac: float, points: list[tuple[float, float]]) -> int:
 
 
 class SimDevice:
-    def __init__(self, params: CycleParams, phase_seconds: float = 4.0):
+    def __init__(
+        self, params: CycleParams, phase_seconds: float = 4.0, clock=time.monotonic
+    ):
         self.params = params
         self.phase_seconds = phase_seconds
+        self.clock = clock
         self.mode: str | None = None
         self.started = 0.0
         self.sent: list[bytes] = []
@@ -1289,11 +1292,11 @@ class SimDevice:
         limit = decode_base240(frame[6], frame[7])
         if cmd == CMD_START_CV_CHARGE:
             self.mode = "charge"
-            self.started = time.monotonic()
+            self.started = self.clock()
             self.setpoints = (current, voltage, limit * 10)
         elif cmd == CMD_START_CC_DISCHARGE:
             self.mode = "discharge"
-            self.started = time.monotonic()
+            self.started = self.clock()
             self.setpoints = (current, voltage, limit)
         elif cmd in (CMD_STOP, CMD_DISCONNECT):
             self.mode = None
@@ -1306,7 +1309,7 @@ class SimDevice:
             return [
                 Report(0x64, "idle", "firmware", 3700, 0, 0),
             ]
-        elapsed = time.monotonic() - self.started
+        elapsed = self.clock() - self.started
         frac = min(elapsed / self.phase_seconds, 1.0)
         finished = frac >= 1.0
         nominal_mah = 1200.0
