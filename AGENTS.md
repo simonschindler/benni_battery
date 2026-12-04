@@ -1,0 +1,165 @@
+# AGENT memory — EBC-A20 capacity testing
+
+Last updated: 2026-12-04. Read this first when picking up the work.
+
+## Mission
+
+Measure the real capacity of four 18650 Li-ion cells (advertised 3.7 V / 1200 mAh) that a customer suspects are below spec, then produce a customer report. See `REPORT_NOTES.md` for the report structure, battery provenance notes and observations so far.
+
+## Repo
+
+Git repo. History: upstream import of ebc-battery-tester (`7b65bf4`), cycle test script (`3e1dabb`), batch mode and web UI (`b555b34`), then the fixes from the first hardware run on 2026-12-04 (see `git log`).
+
+## Status
+
+- Tooling is ready and tested: unit/integration tests, `--simulate`, and short hardware runs on cell1 with the EBC-A20 (2 cycles with 2-min discharges, an interrupted run, and a run after the last fixes).
+- **The real 4-cell batch has not run yet.** A first attempt started 2026-12-04 10:48 on the Mac and was stopped at 11:25, during cell1's first charge, to fix the tooling and move the test to another computer. Its data was discarded; observations are in `REPORT_NOTES.md`.
+- cell1 has been partly charged and discharged by the hardware checks (a few tens of mAh). That does not matter: cycles 1–2 are conditioning and are left out of the statistics.
+- Next step: run the batch on the other computer (see "Next steps").
+
+### Fixes made after the first hardware run (all covered by tests)
+
+- **Charge cutoff:** the EBC-A20 cannot end a charge below 0.10 A. A 60 mA request was echoed and applied as 100 mA. The default is now 0.1 A. The script reads the setpoints the device echoes and logs `Device setpoints: …` once per phase, plus `WARNING: device applied … (requested …)` on any mismatch.
+- **Conditioning:** `--conditioning-cycles N` leaves cycles 1..N out of `stats.txt`, `cells.csv` and the web UI.
+- **No data loss:** every report is streamed to `samples.csv` and flushed. `cycles.csv`, `stats.txt` and the plots are rewritten after every cycle. `run.log` records the command line, settings, device setpoints, warnings, phase results and errors.
+- **Clean abort:** on Ctrl-C, a serial error or a USB unplug the script sends Stop + Disconnect, writes partial results, marks the cell `aborted: <reason>` and writes `cells.csv`. Exit code 130 (Ctrl-C) or 1.
+- **Timeouts and failed cells:** `--charge-timeout` (default 6 h) and `--discharge-timeout` (default twice the time the rated capacity needs, else 12 h); `--phase-timeout` sets both. A cell is marked `failed: <reason>` when a phase times out, no battery is detected, or the device ignores Start three times (Stop is sent between attempts). The batch then continues at the next swap prompt.
+- **Stale reports:** input buffered during a cell swap is dropped before battery detection. A "finished" report left over from the previous run no longer ends a new phase. Capacity is counted from the phase's lowest reading, because the counter resets at Start.
+- **Phase end:** the device sends the "finished" report only once. A phase now also ends after two consecutive idle reports that follow active ones.
+- **Framing:** frames are cut at the fixed 19-byte length. Before, a frame whose checksum byte was 0xF8 was truncated and dropped (about 1 in 256).
+- **Rest data:** rest periods are recorded in `samples.csv` as phase `rest`.
+- **`FRAMES.md`:** parity is 8O1 (not 8E1), the checksum example ends `4e f8`, reports come about every 2 s, setpoint echo scaling is ×10, and the finished report is sent once.
+
+## Hardware and protocol facts (verified on this unit, firmware 3.0.8)
+
+- Tester: ZKETECH EBC-A20 via the CH340 USB serial cable, VID `0x1a86`, PID `0x7523`. `cycle_test.py` auto-detects it; `--list-ports` lists ports.
+- Ports:
+  - macOS: `/dev/cu.usbserial-*`, built-in `AppleUSBCHCOM` driver. It was `/dev/cu.usbserial-1130` on the Mac. Use `cu.*`, not `tty.*`.
+  - Linux: `/dev/ttyUSB0`. The user needs to be in the `dialout` group (`uucp` on Arch).
+  - Windows: `COMx`, with the CH340 driver.
+- Serial settings: 9600 baud, 8 data bits, **odd** parity, 1 stop bit (8O1).
+- Frames:
+  - Outbound: 10 bytes `[0xFA, cmd, p1..p6, xor, 0xF8]`.
+  - Inbound: 19 bytes `[0xFA, 16-byte payload, xor, 0xF8]`.
+  - Values are base-240 encoded with an XOR checksum. Details are in `FRAMES.md` and `src/device.rs`.
+- Reports arrive about every 2 s. For about 15 s after Connect, firmware reports (cmd `0x64`–`0x70`) are interleaved.
+- Reports echo the active setpoints:
+  - set current ×10 mA;
+  - set voltage ×10 mV (charge voltage or discharge cutoff);
+  - charge cutoff current ×10 mA;
+  - CC discharge time limit in minutes.
+  The upstream Rust GUI decodes voltage and cutoff without the ×10. This is a display bug in the GUI and is not fixed there.
+- The minimum charge cutoff is **0.10 A**.
+- Finished states:
+  - `0x14` CC discharge done;
+  - `0x15` CP discharge done;
+  - `0x16` charge done.
+  Each is sent **once**, followed at once by an idle report of the same mode (`0x00`/`0x01`/`0x02`). Idle reports keep the run's capacity.
+- A charge started on an already-full cell still reports active for about 4 s before it finishes.
+- Start works directly after a finished run; no Stop is needed. The capacity counter restarts at 0 on each Start.
+- The device occasionally sends a bad checksum (firmware bug). Such frames are still accepted.
+- Firmware report constants on this unit are 2981 and 2094; `FRAMES.md` lists 2988/2087 from the upstream author's unit.
+- Resolution is 10 mA / 10 mV (hobby grade).
+
+## Batteries under test
+
+- Four 18650 Li-ion cells, 1200 mAh advertised, 3.7 V nominal.
+- The customer suspects the real capacity is below the advertised value.
+- **Important:** the producer soldered cables directly to the cell contacts instead of using a proper battery housing/holder. Soldering can irreversibly damage cells through heat and mechanical stress. Record this in the report as a pre-existing condition and a plausible contributing factor, not a proven cause.
+- Inspect for swelling, leakage or damage before and during testing. Stop a cell that overheats.
+
+## Test protocol chosen
+
+Rated capacity is normally measured at 0.2C to 2.75 V. Match that for a fair comparison:
+
+- Charge 0.6 A (0.5C) CC/CV to 4.2 V, cutoff 0.10 A. The plan was 60 mA (C/20), but 0.10 A is the device minimum. This biases capacity about 0.5 % low; see `REPORT_NOTES.md`.
+- Rest 1 h after charge and after discharge.
+- Discharge 0.24 A (0.2C) to 2.75 V.
+- 5 cycles per cell. `--conditioning-cycles 2` leaves out cycles 1–2, so the reported value is mean ± std of cycles 3–5.
+- 20–25 °C; record the actual temperature.
+- Label the cells `cell1`..`cell4`.
+
+Command (macOS):
+
+```bash
+caffeinate -dimsu .venv/bin/python cycle_test.py --cells 4 --cycles 5 \
+  --conditioning-cycles 2 \
+  --charge-current 0.6 --charge-voltage 4.2 --charge-cutoff-current 0.1 \
+  --discharge-current 0.24 --discharge-cutoff-voltage 2.75 \
+  --rest 3600 --rated-mah 1200 --out results --web
+```
+
+- Keep the computer awake for the whole batch:
+  - macOS: `caffeinate -dimsu`.
+  - Linux: replace it with `systemd-inhibit --what=idle:sleep`, or disable suspend.
+  - Windows: set the power plan to never sleep.
+- Run the batch inside `tmux` (`tmux new -s ebc`; detach with Ctrl-b d; reattach with `tmux attach -t ebc`). The batch then survives a closed terminal or SSH session. The swap prompt needs an interactive terminal.
+- `--web` serves `http://127.0.0.1:8765/` on localhost only. It shows a live V/I chart, the current cell's cycles and a completed-cells table.
+  - Add `--no-open` on a headless machine.
+  - From another machine: `ssh -L 8765:127.0.0.1:8765 <host>`, then open the same URL.
+  - The web UI only lives while the process runs; results persist in `results/`.
+- Between cells the CLI prints `Cell cell1 done. Swap to cell2, then press Enter.` and waits. Swap the physical cell, inspect it, then press Enter. A failed cell shows `Cell cell1 failed: <reason>. …` instead.
+- Expected duration: each cycle takes about 8–9 h (about 2 h charge, 1 h rest, about 5 h discharge, 1 h rest), so about 42 h per cell and about 7–8 days for all 4 cells, plus the time a swap waits for a person.
+
+## Tooling
+
+- `cycle_test.py`: the CLI. Contains the protocol codec, cycle runner, batch mode, live status line, and CSV/stats/plot output.
+- `cycle_web.py` + `web/index.html`: stdlib live web UI (`/api/state` JSON, no external deps).
+- `test_cycle_test.py`, `test_cycle_web.py`: unit and integration tests (`.venv/bin/python -m unittest`).
+- `requirements.txt`: pyserial, matplotlib. The venv is `.venv/` (gitignored). Developed on Python 3.14.
+- `.opencode/skills/ebc-cycle-test/SKILL.md`: agent usage skill (flags, outputs, failure handling, troubleshooting).
+- Upstream Rust app: build with `cargo build --release`; the binary is `target/release/ebc_battery_tester`. It is not needed for the test. Quit it if it is running, because it holds the port.
+
+Set up on a new computer:
+
+```bash
+git clone <remote> benni && cd benni
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+.venv/bin/python -m unittest
+.venv/bin/python cycle_test.py --list-ports
+```
+
+On Windows use `.venv\Scripts\python` in place of `.venv/bin/python`.
+
+Simulate without hardware:
+
+```bash
+.venv/bin/python cycle_test.py --simulate --cycles 2 --sim-phase-seconds 2 --out /tmp/ebc-sim
+```
+
+## Outputs
+
+- `results/run.log`: timestamped command line, settings, device setpoints, warnings, phase results (with end voltage and current) and errors.
+- `results/<cell>/samples.csv`: every report (about every 2 s), streamed as it arrives. Phases are `charge`, `discharge` and `rest`; there is a `state` column.
+- `results/<cell>/cycles.csv`, `stats.txt` (starts with `Status:`), `curves.png`, `capacity_vs_cycle.png`: rewritten after every cycle.
+- `results/cells.csv`: per cell, the status, cycles completed, reported cycles, mean and std discharge mAh, % of rated, charge mAh, efficiencies and fade.
+- A single-cell run (no `--cells`/`--labels`) writes the per-cell files directly into `--out`.
+
+## Failures and re-runs
+
+- A failed or aborted cell keeps its partial data; its `stats.txt` and `cells.csv` row say why.
+- The exit code is 0 only if every cell completed.
+- To re-run some cells, use `--labels cell3,cell4` with a **new** `--out` directory. Files of the same label in an existing directory are overwritten.
+
+## Gotchas / decisions
+
+- A standalone pyserial CLI was chosen over a headless Rust mode: faster, the protocol was already documented, and no app refactor was needed.
+- Only one process can own the serial port. Quit the GUI app and any other run before starting.
+- The GUI app enumerates devices at startup (there is a refresh button) and showed duplicate `cu.*`/`tty.*` entries on macOS.
+- `--yes` skips the start confirmation, not the physical cell-swap gate.
+- A charge cutoff request below 0.1 A has no effect on this device; the script warns.
+- The EBC-A20 is hobby grade (10 mA / 10 mV). State this and the test conditions in the customer report. Re-test with a calibrated instrument if the shortfall is borderline.
+
+## Next steps (on the new computer)
+
+1. Clone, create the venv, run the tests (all must pass) and `--list-ports`.
+2. Make sure nothing else uses the port.
+3. Inspect the four cells and note any damage, especially around the soldered contacts. Record the room temperature.
+4. Start the batch in `tmux` with the command above (add `--no-open` if headless). Check that `results/run.log` shows `Device setpoints: charge 0.600 A to 4.200 V, cutoff 0.100 A` and no `WARNING:`.
+5. Swap cells at each prompt, about every 42 h, and inspect each cell while swapping.
+6. After the run, read `results/cells.csv`, each `results/<cell>/stats.txt`, the plots and any `WARNING:` lines in `run.log`.
+7. Fill in the results table in `REPORT_NOTES.md`. Write the customer report using its outline, including:
+   - the soldered-contact provenance note;
+   - the 0.10 A charge cutoff;
+   - the measurement caveats.
+8. Ask the customer for the datasheet / rated test conditions and the cell history, if not already known.
